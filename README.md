@@ -17,7 +17,8 @@ Highlights:
   binning of IRSA per-visit spectrophotometry; per-object channels
   become exact narrow-band filters in both backends.
 - **Three backends, one contract.** eazy-py (an official engine plus a
-  vectorized quick engine implemented directly in numpy and scipy),
+  vectorized quick engine implemented directly in numpy and scipy, and a
+  fast engine for fits of SPHEREx channels alone),
   Prospector (seeded dynesty/emcee, checkpointing, stellar-library
   assertion), and a linear spectral engine (non-negative least squares
   over a template basis with emission and interstellar-absorption

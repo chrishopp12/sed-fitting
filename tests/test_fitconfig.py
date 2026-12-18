@@ -159,6 +159,24 @@ def test_quick_envelope() -> None:
     assert official["eazy"]["extra_params"] == {"X": 1}
 
 
+def test_the_fast_engine_shares_the_quick_envelope() -> None:
+    """The fast engine refuses what the quick engine refuses, by name."""
+    _fails(_eazy(eazy={"engine": "fast", "fitter": "bvls"}),
+           "fast engine is NNLS-only")
+    _fails(_eazy(eazy={"engine": "fast", "prior": True, "prior_file": "p",
+                       "prior_filter": "f"}), "fast engine has no priors")
+
+
+def test_the_engine_enters_the_run_identity() -> None:
+    """A fast run never shares a run identity with a quick run of the same config."""
+    def identity(engine: str) -> str:
+        resolved = resolve_config(parse_fit_config(_eazy(eazy={"engine": engine})),
+                                  target_z_ref=0.106)
+        return run_id(hash_projection(resolved), "p" * 64, "q" * 64)
+
+    assert identity("fast") != identity("quick")
+
+
 def test_prospector_conditionals() -> None:
     _fails(_prospector(zred=None), "requires a zred block")
     _fails(_prospector(fit_redshift=False), "fit_redshift is off")
@@ -247,7 +265,9 @@ def test_clip_channels_block() -> None:
            "max_channels")
     _fails(_eazy(eazy={"clip_channels": {"floor": 1}}), "unknown keys")
     _fails(_eazy(eazy={"engine": "eazy-py", "clip_channels": {}}),
-           "quick-engine option")
+           "fast-engine option")
+    fast = parse_fit_config(_eazy(eazy={"engine": "fast", "clip_channels": {}}))
+    assert fast["eazy"]["clip_channels"]["sigma"] == 5.0
 
 
 def test_clip_channels_off_keeps_identity() -> None:

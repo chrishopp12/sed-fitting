@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 import pytest
 from synthetic import (BANDS, PACKAGED_TEMPLATES as _PACKAGED, REG, Z_TRUE,
@@ -18,7 +19,10 @@ if TYPE_CHECKING:
 pytest.importorskip("eazy")
 
 from sedfit.backends.eazy.fitting import run_official
-from sedfit.backends.eazy.quick import run_quick
+from sedfit.backends.eazy.quick import (build_channels, design_cube, design_matrix,
+                                        load_quick_templates, run_quick,
+                                        running_integral, tophat_cube,
+                                        tophat_edges)
 from sedfit.backends.eazy.results import load_run
 from sedfit.backends.eazy.templates import (content_digests, template_summary,
                                             write_templates_param)
@@ -250,3 +254,94 @@ def test_quick_clip_stops_at_its_channel_cap(tmp_path: Path) -> None:
     assert not capped.clipped.any()
     both = _quick_clip_run(tmp_path / "both", far, {"sigma": 5.0})
     assert int(both.clipped.sum()) == 2
+
+
+# ------------------------------------
+# The fast engine
+# ------------------------------------
+
+def _spherex_bands() -> pd.DataFrame:
+    """Sixty SPHEREx top-hat channels across the instrument's range."""
+    wave_um = np.geomspace(0.75, 4.95, 60)
+    return pd.DataFrame({"band": [f"SPHEREx_{i:03d}" for i in range(len(wave_um))],
+                         "wave_um": wave_um, "bandwidth_um": wave_um / 60.0})
+
+
+def _packaged(run_dir: Path) -> list[tuple]:
+    """The packaged Brown et al. templates, as the quick engine loads them."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return load_quick_templates({"templates": _PACKAGED,
+                                 "template_pattern": "*.dat"}, run_dir)
+
+
+def _spherex_frame(tmp_path: Path) -> pd.DataFrame:
+    """One packaged template at Z_TRUE through the sixty channels, 2% errors."""
+    frame = _spherex_bands()
+    fnu = design_matrix(Z_TRUE, _packaged(tmp_path / "truth")[10:11],
+                        build_channels(frame, REG))[0]
+    flux = 100.0 * fnu / np.median(fnu)
+    frame["flux_uJy"] = flux
+    frame["flux_err_uJy"] = 0.02 * flux
+    frame["scatter_uJy"] = 0.02 * flux
+    frame["n_exp"] = 5
+    frame["qa_flags"] = np.full(len(frame), np.nan, dtype=object)
+    return frame[["band", "flux_uJy", "flux_err_uJy", "scatter_uJy", "wave_um",
+                  "bandwidth_um", "n_exp", "qa_flags"]]
+
+
+def _engine_run(tmp_path: Path, frame: pd.DataFrame, engine: str) -> FitResult:
+    """The frame fit by one engine with the packaged templates."""
+    work = tmp_path / engine
+    work.mkdir()
+    cfg = _config(work, engine=engine, templates=_PACKAGED,
+                  template_pattern="*.dat")
+    policy = apply_policy(frame, registry=REG, min_valid_bands=5,
+                          min_snr_broadband=0.0, err_floor=0.0)
+    return run_quick(cfg, frame, policy, work / "run", registry=REG)
+
+
+def test_the_fast_cube_matches_the_quick_cube(tmp_path: Path) -> None:
+    """Running integrals reproduce node-by-node quadrature through top-hats."""
+    frame = _spherex_bands()
+    templates = _packaged(tmp_path)
+    zgrid = np.array([0.01, 0.4, 1.2])
+    quick = design_cube(zgrid, templates, build_channels(frame, REG))
+    lo_AA, hi_AA = tophat_edges(frame, REG)
+    fast = tophat_cube(zgrid, running_integral(templates), lo_AA, hi_AA)
+    scale = np.abs(quick).max(axis=(0, 2), keepdims=True)
+    relative = np.abs(fast - quick) / np.maximum(np.abs(quick), 1e-3 * scale)
+    assert np.median(relative) < 1e-5
+    assert np.quantile(relative, 0.99) < 1e-3
+
+
+def test_the_fast_engine_reproduces_the_quick_engine(tmp_path: Path) -> None:
+    """Both engines recover a synthetic SPHEREx galaxy at the same redshift."""
+    frame = _spherex_frame(tmp_path)
+    quick = _engine_run(tmp_path, frame, "quick")
+    fast = _engine_run(tmp_path, frame, "fast")
+    assert abs(float(fast.z_ml[0]) - float(quick.z_ml[0])) <= 1e-4
+    assert abs(float(fast.z_percentiles[0, 2])
+               - float(quick.z_percentiles[0, 2])) <= 1e-4
+    assert abs(float(fast.z_ml[0]) - Z_TRUE) <= 1e-3
+    assert float(fast.chi2_best[0]) < 0.1
+    info = (tmp_path / "fast" / "run" / "engine.info").read_text()
+    assert info.startswith("engine: fast")
+
+
+def test_the_fast_engine_refuses_broadband_filters(tmp_path: Path) -> None:
+    """Only SPHEREx top-hat channels can be read from running integrals."""
+    frame = _synth_frame()
+    cfg = _config(tmp_path, engine="fast")
+    policy = apply_policy(frame, registry=REG, min_valid_bands=5,
+                          min_snr_broadband=0.0, err_floor=0.0)
+    with pytest.raises(ValueError, match="SPHEREx top-hat channels only"):
+        run_quick(cfg, frame, policy, tmp_path / "run", registry=REG)
+
+
+def test_template_spectra_are_read_once_per_process(tmp_path: Path) -> None:
+    """A second load returns the same read-only arrays without parsing again."""
+    first = _packaged(tmp_path / "a")
+    second = _packaged(tmp_path / "b")
+    assert all(a[1] is b[1] and a[2] is b[2] for a, b in zip(first, second))
+    assert not first[0][2].flags.writeable
+

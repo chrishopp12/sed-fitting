@@ -44,7 +44,7 @@ BACKENDS = ("eazy", "prospector", "linear")
 # test_every_backend_declares_whether_it_uses_photometry pins the entry.
 USES_PHOTOMETRY = {"eazy": True, "prospector": True, "linear": False}
 Z_STEP_TYPES = ("linear", "log")
-EAZY_ENGINES = ("quick", "eazy-py")
+EAZY_ENGINES = ("quick", "fast", "eazy-py")
 EAZY_MODES = ("combo", "single")
 EAZY_FITTERS = ("nnls", "bvls", "lstsq")
 SFH_FAMILIES = ("delayed-tau", "tau", "continuity")
@@ -525,20 +525,20 @@ def _parse_eazy(label: str, raw: dict) -> dict:
     if cfg["clip_channels"] is not None:
         cfg["clip_channels"] = _parse_clip(f"{label}.clip_channels",
                                            cfg["clip_channels"])
-        if cfg["engine"] != "quick":
-            raise ValueError(f"{label}: clip_channels is a quick-engine "
+        if cfg["engine"] not in ("quick", "fast"):
+            raise ValueError(f"{label}: clip_channels is a quick- and fast-engine "
                              f"option; engine 'quick' is the remedy")
 
-    if cfg["engine"] == "quick":
+    if cfg["engine"] in ("quick", "fast"):
         remedy = "engine 'eazy-py' is the remedy"
         if cfg["prior"]:
-            raise ValueError(f"{label}: the quick engine has no priors; "
+            raise ValueError(f"{label}: the {cfg['engine']} engine has no priors; "
                              f"{remedy}")
         if cfg["fitter"] != "nnls":
-            raise ValueError(f"{label}: the quick engine is NNLS-only; "
+            raise ValueError(f"{label}: the {cfg['engine']} engine is NNLS-only; "
                              f"{remedy}")
         if cfg["extra_params"]:
-            raise ValueError(f"{label}: the quick engine takes no "
+            raise ValueError(f"{label}: the {cfg['engine']} engine takes no "
                              f"extra_params; {remedy}")
     return cfg
 

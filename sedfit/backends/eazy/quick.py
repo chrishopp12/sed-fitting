@@ -31,6 +31,19 @@ nodes (sub-grid-step agreement, not bit-identical); best-fit and fixed-z
 designs are direct projections rather than spline interpolations of the
 precomputed grid.
 
+The fast engine (engine "fast") is this engine for tables of SPHEREx
+top-hat channels only. A top-hat's photon-counting average of f_nu is its
+mean over ln(wavelength), so each template's running integral over
+ln(wavelength), tabulated once on a uniform grid (FAST_LN_STEP), gives
+every channel at every redshift from two lookups instead of node-by-node
+quadrature. Each channel's edges sit half a pad outside the open interval
+of make_spherex_tophat's curve, which ramps to zero across that pad, so the
+two engines agree to first order in the pad. Everything after the design
+(template error, NNLS scan, ln P(z), clipping, outputs) is shared. Parsed
+template spectra are kept per process for both engines, and running
+integrals per template set for the fast one, so a batch worker reads and
+tabulates a set once.
+
 Data products (per run directory): config.json, catalog.csv,
 templates.param, template_error.dat, engine.info, plus summary.csv /
 arrays.npz [/ singles.csv] -- results.load_run works on either engine's
@@ -42,6 +55,7 @@ Requirements:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass
@@ -76,6 +90,16 @@ IGM_REST_LIMIT = 1300.0     # rest wavelength where eazy's IGM departs from 1
 # least this resolution so the trapezoid weights sample template structure
 # between sparse native curve nodes.
 QUAD_RESOLUTION = 2000.0
+
+# The fast engine's running-integral grid step in ln(wavelength), and the
+# redshifts read per block (bounding the block's memory).
+FAST_LN_STEP = 2.0e-4
+FAST_Z_CHUNK = 64
+
+# Per-process caches: parsed spectra by file identity, running integrals
+# by template-set content.
+_SPECTRA: dict[tuple, tuple] = {}
+_RUNNING: dict[tuple, RunningIntegral] = {}
 
 
 # ------------------------------------
@@ -248,22 +272,40 @@ def load_quick_templates(eazy_cfg: dict, run_dir: str | Path) -> list[tuple]:
         if not spec_path.is_absolute():
             spec_path = Path(param_path).parent / spec_path
         wave_scale = float(tokens[2]) if len(tokens) > 2 else 1.0
-        try:
-            data = np.loadtxt(spec_path, comments="#", usecols=(0, 1))
-        except Exception as err:
-            raise ValueError(
-                f"the quick engine reads two-column ASCII spectra only; "
-                f"{spec_path} failed ({err}); use the official engine for "
-                f"FITS/CSV template tables") from None
-        wave = data[:, 0] * wave_scale
-        flam = data[:, 1]
-        order = np.argsort(wave)
-        wave, flam = wave[order], flam[order]
-        keep = np.concatenate(([True], np.diff(wave) > 0))
-        wave, flam = wave[keep], flam[keep]
-        # eazy names templates by file basename, extension included.
-        templates.append((spec_path.name, wave, flam * wave**2 / CLIGHT_AA))
+        templates.append(_read_spectrum(spec_path, wave_scale))
     return templates
+
+
+def _read_spectrum(spec_path: Path, wave_scale: float) -> tuple:
+    """One template as (name, wave_rest_AA, fnu_rest), parsed once per process.
+
+    The cache key is the file's resolved path, size and modification time,
+    so an edited file is read again. The cached arrays are shared between
+    runs and made read-only.
+    """
+    stat = spec_path.stat()
+    key = (str(spec_path.resolve()), stat.st_size, stat.st_mtime_ns, wave_scale)
+    if key in _SPECTRA:
+        return _SPECTRA[key]
+    try:
+        data = np.loadtxt(spec_path, comments="#", usecols=(0, 1))
+    except Exception as err:
+        raise ValueError(
+            f"the quick engine reads two-column ASCII spectra only; "
+            f"{spec_path} failed ({err}); use the official engine for "
+            f"FITS/CSV template tables") from None
+    wave = data[:, 0] * wave_scale
+    flam = data[:, 1]
+    order = np.argsort(wave)
+    wave, flam = wave[order], flam[order]
+    keep = np.concatenate(([True], np.diff(wave) > 0))
+    wave, flam = wave[keep], flam[keep]
+    fnu = flam * wave**2 / CLIGHT_AA
+    wave.flags.writeable = False
+    fnu.flags.writeable = False
+    # eazy names templates by file basename, extension included.
+    _SPECTRA[key] = (spec_path.name, wave, fnu)
+    return _SPECTRA[key]
 
 
 def design_matrix(z: float, templates: list[tuple],
@@ -289,6 +331,138 @@ def design_cube(zgrid: np.ndarray, templates: list[tuple],
     cube = np.empty((len(zgrid), len(templates), len(ch.wsum)))
     for iz, z in enumerate(zgrid):
         cube[iz] = design_matrix(z, templates, ch)
+    return cube
+
+
+# ------------------------------------
+# The fast engine: top-hat channels from running integrals
+# ------------------------------------
+
+@dataclass(frozen=True)
+class RunningIntegral:
+    """Every template's running integral of f_nu over ln(wavelength).
+
+    table[k, j] is template j's integral from the grid's start to
+    ln_start + k * step (ln of Angstrom), trapezoidal on the grid.
+    """
+    ln_start: float
+    step: float
+    table: np.ndarray     # (NU, NTEMP)
+
+
+def tophat_edges(frame: pd.DataFrame,
+                 registry: Registry) -> tuple[np.ndarray, np.ndarray]:
+    """Every band's top-hat edges [Angstrom], for the fast engine.
+
+    make_spherex_tophat's curve is 1 across the open interval and ramps
+    linearly to zero across a pad outside each edge; to first order in the
+    pad, that curve is a top-hat half a pad wider on each side.
+
+    Raises
+    ------
+    ValueError
+        When a band is not a SPHEREx top-hat channel.
+    """
+    lo, hi = [], []
+    for row in frame.itertuples(index=False):
+        band = str(row.band)
+        if not registry.is_spherex(band):
+            raise ValueError(f"the fast engine fits SPHEREx top-hat channels "
+                             f"only; band {band!r} is not one; engine "
+                             f"'quick' is the remedy")
+        wave, _ = make_spherex_tophat(float(row.wave_um),
+                                      float(row.bandwidth_um))
+        lo.append(wave[1] - (wave[1] - wave[0]) / 2.0)
+        hi.append(wave[-2] + (wave[-1] - wave[-2]) / 2.0)
+    return np.asarray(lo), np.asarray(hi)
+
+
+def running_integral(templates: list[tuple], *,
+                     step: float = FAST_LN_STEP) -> RunningIntegral:
+    """The running integrals of a template set over its full wavelength span.
+
+    Parameters
+    ----------
+    templates : list of tuple
+        (name, wave_rest_AA, fnu_rest) triples, as load_quick_templates
+        returns them.
+    step : float
+        Grid step in ln(wavelength). [default: FAST_LN_STEP]
+
+    Returns
+    -------
+    integral : RunningIntegral
+        The tabulated integrals; zero flux outside each template's span.
+    """
+    lo = min(float(wave[0]) for _, wave, _ in templates)
+    hi = max(float(wave[-1]) for _, wave, _ in templates)
+    ln_lam = np.arange(np.log(lo), np.log(hi) + step, step)
+    lam = np.exp(ln_lam)
+    table = np.empty((len(ln_lam), len(templates)))
+    for j, (_, wave, fnu) in enumerate(templates):
+        f = np.interp(lam, wave, fnu, left=0.0, right=0.0)
+        table[:, j] = np.concatenate([[0.0], np.cumsum(0.5 * (f[1:] + f[:-1]) * step)])
+    return RunningIntegral(float(ln_lam[0]), step, table)
+
+
+def _cached_running_integral(templates: list[tuple]) -> RunningIntegral:
+    """running_integral, computed once per process for each template set's content."""
+    digest = hashlib.blake2b(digest_size=16)
+    for name, wave, fnu in templates:
+        digest.update(name.encode())
+        digest.update(np.ascontiguousarray(wave).tobytes())
+        digest.update(np.ascontiguousarray(fnu).tobytes())
+    key = (digest.hexdigest(), FAST_LN_STEP)
+    if key not in _RUNNING:
+        _RUNNING[key] = running_integral(templates)
+    return _RUNNING[key]
+
+
+def _read_running(integral: RunningIntegral, u: np.ndarray) -> np.ndarray:
+    """The running integrals at ln-wavelengths u (any shape), (..., NTEMP).
+
+    Linear between grid nodes and held at the grid's ends, where every
+    template's flux is zero.
+    """
+    n_nodes = integral.table.shape[0]
+    x = np.clip((u - integral.ln_start) / integral.step, 0.0, n_nodes - 1.0)
+    i = np.minimum(x.astype(int), n_nodes - 2)
+    frac = (x - i)[..., None]
+    return integral.table[i] * (1.0 - frac) + integral.table[i + 1] * frac
+
+
+def tophat_cube(zgrid: np.ndarray, integral: RunningIntegral,
+                lo_AA: np.ndarray, hi_AA: np.ndarray) -> np.ndarray:
+    """Every template's mean f_nu through every top-hat channel at every redshift.
+
+    A top-hat's photon-counting average of f_nu is its mean over
+    ln(wavelength): the running integral's difference across the channel's
+    rest-frame edges over their ln width. No (1+z) flux factor, as in
+    design_matrix.
+
+    Parameters
+    ----------
+    zgrid : np.ndarray
+        Redshifts.
+    integral : RunningIntegral
+        The template set's running integrals.
+    lo_AA, hi_AA : np.ndarray
+        Each channel's observed edges [Angstrom], as tophat_edges gives
+        them.
+
+    Returns
+    -------
+    cube : np.ndarray
+        (NZ, NTEMP, NFILT), the shape design_cube returns.
+    """
+    ln_lo, ln_hi = np.log(lo_AA), np.log(hi_AA)
+    width = (ln_hi - ln_lo)[None, :, None]
+    cube = np.empty((len(zgrid), integral.table.shape[1], len(ln_lo)))
+    for start in range(0, len(zgrid), FAST_Z_CHUNK):
+        shift = np.log1p(zgrid[start:start + FAST_Z_CHUNK])[:, None]
+        mean = (_read_running(integral, ln_hi[None, :] - shift)
+                - _read_running(integral, ln_lo[None, :] - shift)) / width
+        cube[start:start + FAST_Z_CHUNK] = np.transpose(mean, (0, 2, 1))
     return cube
 
 
@@ -472,17 +646,17 @@ def _sed_payload(z: float, chi2: float, coeffs: np.ndarray,
 # ------------------------------------
 
 def _validate_quick(eazy_cfg: dict) -> None:
-    """Reject configurations the quick engine cannot honor."""
+    """Reject configurations the quick and fast engines cannot honor."""
     if eazy_cfg["prior"]:
-        raise ValueError("the quick engine does not support priors; run "
+        raise ValueError("the quick and fast engines do not support priors; run "
                          "the official engine")
     if eazy_cfg["fitter"] != "nnls":
-        raise ValueError(f"the quick engine implements fitter='nnls' only, "
+        raise ValueError(f"the quick and fast engines implement fitter='nnls' only, "
                          f"got {eazy_cfg['fitter']!r}; run the official "
                          f"engine")
     if eazy_cfg["extra_params"]:
-        print("WARNING: extra_params are eazy-py overrides; the quick "
-              f"engine ignores them: {sorted(eazy_cfg['extra_params'])}")
+        print("WARNING: extra_params are eazy-py overrides; the quick and "
+              f"fast engines ignore them: {sorted(eazy_cfg['extra_params'])}")
 
 
 def run_quick(
@@ -494,7 +668,7 @@ def run_quick(
         registry: Registry,
         phot_sha256: str | None = None,
     ) -> FitResult:
-    """Run the vectorized quick fit for one policy-applied table.
+    """Run the vectorized quick (or fast) fit for one policy-applied table.
 
     Parameters
     ----------
@@ -526,9 +700,15 @@ def run_quick(
     shutil.copyfile(resolve_tef(eazy_cfg), tef_dst)
     (run_dir / "config.json").write_text(
         json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    (run_dir / "engine.info").write_text(
-        "engine: quick (vectorized eazy-faithful reimplementation; "
-        "no eazy-py)\n", encoding="utf-8")
+    engine = eazy_cfg["engine"]
+    if engine == "fast":
+        lo_AA, hi_AA = tophat_edges(frame, registry)
+        info = ("engine: fast (the quick engine with top-hat channels read "
+                "from running integrals over ln(wavelength); no eazy-py)\n")
+    else:
+        info = ("engine: quick (vectorized eazy-faithful reimplementation; "
+                "no eazy-py)\n")
+    (run_dir / "engine.info").write_text(info, encoding="utf-8")
 
     bands = list(policy.bands)
     channels = build_channels(frame, registry)
@@ -549,7 +729,18 @@ def run_quick(
     tef_scale = eazy_cfg["tef_scale"] if eazy_cfg["tef"] else 0.0
     tef = QuickTEF(tef_dst, channels.pivot, scale=tef_scale or 0.0)
     tefgrid = np.array([tef(z) for z in zgrid])                # (NZ, NFILT)
-    cube = design_cube(zgrid, templates, channels)             # (NZ, NTEMP, NFILT)
+    if engine == "fast":
+        integral = _cached_running_integral(templates)
+
+        def design_at(z: float) -> np.ndarray:
+            return tophat_cube(np.array([z]), integral, lo_AA, hi_AA)[0]
+
+        cube = tophat_cube(zgrid, integral, lo_AA, hi_AA)      # (NZ, NTEMP, NFILT)
+    else:
+        def design_at(z: float) -> np.ndarray:
+            return design_matrix(z, templates, channels)
+
+        cube = design_cube(zgrid, templates, channels)         # (NZ, NTEMP, NFILT)
 
     # Single object; masked rows carry the sentinel like an official run.
     ok = np.asarray(policy.fittable, bool)
@@ -598,7 +789,7 @@ def run_quick(
     def evaluate_at(z: float) -> tuple[float, np.ndarray, np.ndarray, dict]:
         var = efnu[0]**2 + (tef(z) * np.maximum(fnu[0], 0.0))**2
         chi2, coeffs, fmodel = _nnls_fit(
-            design_matrix(z, templates, channels), fnu[0], var, ok_data[0])
+            design_at(z), fnu[0], var, ok_data[0])
         sed = _sed_payload(z, chi2, coeffs, fmodel, fnu[0], efnu[0],
                            tempflux, wave0)
         return chi2, coeffs, fmodel, sed

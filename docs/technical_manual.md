@@ -103,7 +103,7 @@ Read this before the deep sections; several words are overloaded.
 | **execution-only field** | `core/fitconfig.py` | A config key that says *where* something lives or *how fast* to compute it, not *what* is computed: `name`, `n_proc`, `templates`, `template_pattern`, `tef_file`. Stripped before hashing. |
 | **content digest** | `backends/eazy/templates.py` | A per-file hash of every resolved template spectrum and the template-error curve, keyed by basename. This is what puts the template *content* into `run_id` while the *path* stays out. |
 | **machinery stamp** | `core/runs.py` | Package version, git revision, FSPS libraries, and dependency versions. Compared when replacing an existing run; **not** part of `run_id`. |
-| **engine** | `backends/eazy/` | Which eazy implementation runs: `quick` (vectorized, in this package) or `eazy-py` (the official code). Both consume the same policy output and write the same *results* products, so `results.load_run` reads either directory; the engine-specific files differ (§5.3). |
+| **engine** | `backends/eazy/` | Which eazy implementation runs: `quick` (vectorized, in this package), `fast` (the quick engine for tables of SPHEREx top-hat channels only, which reads each channel from running integrals), or `eazy-py` (the official code). All three consume the same policy output and write the same *results* products, so `results.load_run` reads any of their directories; the engine-specific files differ (§5.3). |
 
 ### Ambiguous words, resolved
 
@@ -532,12 +532,12 @@ grid), `template_pattern` `*_spec.dat`, `tef` `true`, `tef_file` `null`
 amplitude for that curve; another curve needs its own), `tef_lnp`
 `true`, `prior` `false`, `prior_file` `null`, `prior_filter` `null`,
 `fitter` `nnls`, `n_proc` `4`, `extra_params` `{}`, `save_zcoeffs`
-`false`, `clip_channels` `null`. Under `engine: quick`, a `prior`, a
-non-`nnls` `fitter` and any `extra_params` are hard errors naming
-`engine: eazy-py` as the remedy; `clip_channels` under
+`false`, `clip_channels` `null`. Under `engine: quick` or `engine: fast`,
+a `prior`, a non-`nnls` `fitter` and any `extra_params` are hard errors
+naming `engine: eazy-py` as the remedy; `clip_channels` under
 `engine: eazy-py` is the converse error.
 
-**`clip_channels`** (quick engine only) drops channels that no template
+**`clip_channels`** (quick and fast engines) drops channels that no template
 mix can follow. `null` turns it off; an object turns it on, with
 `sigma` `5.0`, `rounds` `3` and `max_channels` `10` for any key it
 leaves out. After the scan, at the grid redshift of lowest chi-square,
@@ -609,8 +609,8 @@ identity — with nothing written, and `fit --dry-run` is exactly a call
 to it. `run_job` stages, dispatches, plots, and finalizes.
 
 `_machinery` stamps the versions a run's numbers actually depend on: an
-eazy-py version only for the official engine, since the quick engine is
-implemented here in numpy and scipy.
+eazy-py version only for the official engine, since the quick and fast
+engines are implemented here in numpy and scipy.
 
 #### `batch.py`
 The `batch` verb (§3.3). Worker pool, exact resume on `run_id`, failure
@@ -655,6 +655,33 @@ designs taken as direct projections rather than spline interpolations.
 under the quick engine, naming `engine: eazy-py` as the remedy. Both
 engines share `results.percentiles_from_lnp` rather than eazy-py's own
 percentile routine — see the fence below.
+
+**The fast engine.** `engine: fast` is the quick engine for tables of
+SPHEREx top-hat channels only; it refuses any other band, naming
+`engine: quick` as the remedy. A top-hat's photon-counting average of
+f_nu is its mean over ln(wavelength), so each template's running
+integral over ln(wavelength), tabulated once on a uniform grid
+(`FAST_LN_STEP`, 2e-4), gives every channel at every grid redshift from
+two lookups, where the quick engine integrates each channel node by node.
+`make_spherex_tophat`'s curve ramps to zero across a pad outside each
+edge; to first order in that pad it is a top-hat half a pad wider on
+each side, and the fast engine takes those edges. Everything after the
+design (template error, NNLS scan, ln P(z), channel clipping, the
+best-fit and fixed-z solutions, outputs) is the quick engine's own code.
+Through the packaged Brown templates and sixty channels from 0.75 to
+4.95 µm, the two designs differ by a median of 7e-7 of a value (2.6e-4
+at the 99th percentile, 3e-3 at sharp template features). On 30 SPHEREx
+galaxies fit both ways (redshifts 0.01 to 1.2 in steps of 0.001, template
+error and channel clipping on), z50 agreed to a median of 5e-6 (largest
+9e-5), the maximum-likelihood redshift to 5e-5 at most and the best
+chi-square to 3e-4 of its value, and the same channels were clipped; a
+fit took about 2.5 CPU seconds, about 50 times less than the quick
+engine's. Parsed
+template spectra are kept per process by both engines, keyed by each
+file's path, size and modification time, and the fast engine keeps each
+template set's running integrals by content, so a batch worker reads and
+tabulates a set once. The engine name is part of the hashed config, so
+a fast run never shares a run identity with a quick one.
 
 **The percentile fence.** `results.percentiles_from_lnp` replaces
 `PhotoZ.pz_percentiles`, which resamples `ln P(z)` onto its own
@@ -829,7 +856,7 @@ backend stages its own directory, described in 5.8.
     catalog.csv  template_error.dat  summary.csv  arrays.npz
     templates.param         directory-mode template sets only
     singles.csv             single mode only
-    # the quick engine adds:
+    # the quick and fast engines add:
     engine.info
     # the official engine adds:
     FILTER.RES  FILTER.RES.info  zphot.translate  zphot.param.echo

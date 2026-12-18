@@ -133,7 +133,7 @@ It then does three things:
 \begin{enumerate}
   \item \textbf{Builds} one combined photometry table per galaxy, putting
         every instrument on a common flux scale.
-  \item \textbf{Fits} that table with one of two engines and estimates a
+  \item \textbf{Fits} that table with EAZY or Prospector and estimates a
         redshift with uncertainties.
   \item \textbf{Records} everything --- every input file is hashed, every
         setting is saved next to the results, and every run is logged in
@@ -270,8 +270,8 @@ change takes effect immediately with no reinstall.
 
 \subsection{Optional extras}
 
-The base install runs the assembly path and the quick engine --- enough
-for your first run. Four extras exist:
+The base install runs the assembly path and the quick and fast engines
+--- enough for your first run. Four extras exist:
 
 \cmdline{pip install -e ".[eazy]"\qquad\# the official eazy-py engine}
 
@@ -289,8 +289,8 @@ several at once: \texttt{pip install -e ".[eazy,test,dered]"}.
 
 \begin{warnbox}[Prospector on Windows]
 Prospector needs FSPS, which compiles from Fortran source and is
-difficult to build on Windows. The base install and both eazy engines run
-on any platform; if you need Prospector, use Linux or macOS.
+difficult to build on Windows. The base install and all three eazy engines
+run on any platform; if you need Prospector, use Linux or macOS.
 \end{warnbox}
 
 Prospector also needs a copy of the FSPS data files and an environment
@@ -613,6 +613,25 @@ nothing about it, so every galaxy comes back between 0.05 and 0.16
 whether or not it belongs there. Set them for your own sample, as the
 example above does.
 \end{warnbox}
+
+\begin{notebox}[Choosing an engine]
+\texttt{engine} sets how the EAZY fit is computed. It is part of the
+run's identity, so changing it starts a new run.
+\begin{itemize}
+  \item \texttt{quick} (the example above) takes any bands and runs in
+        the base install.
+  \item \texttt{fast} is for tables of SPHEREx channels alone. It gives
+        the quick engine's answers about 50 times sooner: on 30 SPHEREx
+        galaxies the redshifts agreed to within $10^{-4}$, and a fit took
+        about 2.5 CPU seconds. A table with any other band is refused,
+        with \texttt{quick} named as the fix.
+  \item \texttt{eazy-py} runs the official eazy-py code and needs the
+        \texttt{".[eazy]"} extra.
+\end{itemize}
+For a large batch of fast fits, \texttt{-{}-no-plots} saves about a
+third of the time, and the \texttt{plot} verb draws any run's figures
+later.
+\end{notebox}
 
 % ==========================================================
 \section{The verbs}

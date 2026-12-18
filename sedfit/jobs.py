@@ -227,7 +227,7 @@ def _run_eazy(resolved: dict, frame: pd.DataFrame, policy: PolicyResult,
     from sedfit.backends.eazy.results import summarize
 
     engine = resolved["eazy"]["engine"]
-    runner = run_quick if engine == "quick" else run_official
+    runner = run_quick if engine in ("quick", "fast") else run_official
     result = runner(resolved, frame, policy, run_dir, registry=registry,
                     phot_sha256=phot_sha256)
     if plots:
