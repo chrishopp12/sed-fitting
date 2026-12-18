@@ -1,1 +1,1 @@
-"""Backend-neutral analysis: SED figures, line catalogs, equivalent widths."""
+"""Backend-neutral analysis: the unified SED figure and its conventions."""

@@ -1,3 +1,5 @@
+"""Roster generation from a sample catalog and a campaign config."""
+
 from __future__ import annotations
 
 import csv

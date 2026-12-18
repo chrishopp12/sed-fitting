@@ -14,12 +14,11 @@ Data products:
         two columns, component name and rest VACUUM wavelength [A]
 
 Requirements:
-    numpy (audit only), $SPS_HOME is NOT needed
+    the standard library alone; $SPS_HOME is NOT needed
 
 Notes:
     `--check` compares against the shipped lists and writes nothing.
     `--audit` compares every wavelength against sedfit/data/emlines_info.dat.
-    Rationale in DESIGN.md.
 """
 from __future__ import annotations
 
@@ -40,10 +39,9 @@ C_KMS = 299792.458
 # ------------------------------------
 # Sources
 # ------------------------------------
-# STANDARD  NIST ASD vacuum (verified 2026-08-27 against ASD with show_av=3,
-#           the all-vacuum switch -- the default returns AIR above 2000 A).
-#           Every optical value agrees to better than 1 km/s, and MaNGA DAP's
-#           elpmpl11.par matches all 20 digit-for-digit.
+# STANDARD  NIST ASD vacuum, read with show_av=3, the all-vacuum switch --
+#           the default returns AIR above 2000 A. Every optical value agrees
+#           with MaNGA DAP's elpmpl11.par to better than 1 km/s.
 #           The LIMIT IS THE ATOMIC DATA, NOT THE TRANSCRIPTION: propagating
 #           NIST's level uncertainties leaves a rest-wavelength floor of
 #           ~0.2 km/s on [OI]/[OII]/[OIII]/Hbeta-gamma-delta, 0.4 on Halpha,
@@ -51,15 +49,13 @@ C_KMS = 299792.458
 #           [NII] and [SIII]. No S/N removes it; it belongs in a velocity
 #           error budget, and it argues for weighting oxygen and Balmer above
 #           [NII]/[SIII] rather than fitting them equally.
-#           The Balmer values are NIST's intensity-weighted CENTRE OF GRAVITY,
+#           The Balmer values are NIST's intensity-weighted CENTER OF GRAVITY,
 #           correct for an unresolved profile. Some tables instead use the
 #           Ritz wavelength of g-weighted mean levels, ~1.2 km/s higher; that
 #           is a different convention, not a correction.
 #           [NeIII]3869 disagrees with the Atomic Line List by 23 km/s. ALL
 #           carries a stale 1D2 level; NIST and a refereed RR Tel measurement
 #           both support the value here.
-# MORTON    Morton vacuum, via analysis/lines.py's blue_side catalog, verified
-#           against Cloudy at N II] 2141.7057.
 #
 # emlines_info.dat is deliberately NOT a source. It is FSPS's nebular
 # bookkeeping list and sits +4.4 to +5.2 km/s high across the optical, which
@@ -71,6 +67,17 @@ NIST = "NIST ASD vacuum, verified 2026-08-27"
 # measurement wins. Carry the stated uncertainty; these are NOT known to
 # the 0.01 A the other entries are.
 MEASURED = "direct measurement, see notes"
+# NIST ASD Ritz, show_av=3, traced to the critical compilations behind ASD
+# rather than to ASD alone, both of which POSTDATE Morton (2003) and supersede
+# it for these species:
+#   Fe II  Nave & Johansson 2013, ApJS 204, 1
+#   C II   Kramida & Haris 2022, ApJS 260, 11
+# Each Ritz value is reproducible as 1e8/(E_k - E_i) from the NIST level
+# tables. The frame is the one the returned column headers declare
+# (`ritz_wl_vac(A)`), and the Fe II resonance line at 2344.21273 is the
+# vacuum value, where air is 2343.50.
+NAVE = "NIST ASD vacuum / Nave & Johansson 2013, verified 2026-09-04"
+KRAMIDA = "NIST ASD vacuum / Kramida & Haris 2022, verified 2026-09-04"
 
 # (name, wave_vac_A, source). Ordered by wavelength within each block.
 OPTICAL = [
@@ -130,12 +137,69 @@ ULTRAVIOLET = [
     # the strong member. Dropping it entirely is equally defensible: it is a
     # weak intercombination line and every line is false-positive surface.
     ("NII]2143", 2143.450, NIST),
+    # Semi-forbidden 2s2 2p 2P - 2s 2p2 4P, a five-component multiplet
+    # spanning 2324.21-2328.84 and unresolved in galaxy spectra. This is the
+    # STRONGEST member, following the NII]2143 precedent above: a blend
+    # centroid is a different quantity and moves with the level populations.
+    # 4.6 A of multiplet is 590 km/s, so a velocity from this line alone is
+    # not a velocity. Strongest in BOTH the low-density and LTE limits, and
+    # for a structural reason: 4P_5/2 carries the largest statistical weight
+    # and its ONLY E1 decay is to 2P_3/2, since 5/2 -> 1/2 is delta-J = 2.
+    # Strength here is level population, not A -- two other components have
+    # LARGER A-values.
+    #
+    # NOT 2326.113. That is 1e8/(43053.60 - 63.42) from the Atomic Line
+    # List's SUPERSEDED 4P_5/2 level; Kramida & Haris revised it to
+    # 43053.2 +- 0.3 cm-1. The shift is -2.58 km/s, which is 1.2 sigma of
+    # this line's OWN +-2.09 km/s atomic floor, which ranks third behind
+    # [NII]/[SIII] at 2.9 and [NeIII] at 2.3 rather than leading. No C II]
+    # velocity is meaningful below ~2 km/s at any S/N.
+    #
+    # AND AN AIR/VACUUM SLIP HERE LANDS ON A REAL LINE: air(2326.133) =
+    # 2325.419 against the 2P_1/2 - 4P_1/2 component at vacuum 2325.430,
+    # 1.4 km/s apart. A frame error silently substitutes one component of
+    # this multiplet for another, with no numerical tell.
+    ("CII]2326", 2326.133, KRAMIDA),
+    # Fe II fine-structure EMISSION -- the re-emission channel of the same
+    # scattering that produces the FeII resonance ABSORPTION in
+    # interstellar_uv. Emission, so measurable where a depth is not: an
+    # absorption depth is a fraction of the continuum and is uninterpretable
+    # where the continuum is at or below zero, which is where faint high-z
+    # objects sit.
+    #
+    # DELIBERATELY NOT in any BRIGHTER_PARTNER or presence bound. The
+    # resonance/fine-structure relationship is not a brightness ordering, and
+    # these appear only in faint high-z objects where the check would fire on
+    # noise rather than catch anything.
+    # All five terminate on an EXCITED a6D level, confirmed from E_i != 0:
+    # four on J = 7/2 (384.7872 cm-1), and 2632 on J = 5/2 (667.6829). Each
+    # shares its upper level with one of the interstellar_uv resonance lines,
+    # which is the structural signature of the fluorescent channel:
+    #   2365 <- z6P_7/2, also 2344     2626 <- z6D_9/2, also 2600
+    #   2396 <- z6F_9/2, also 2374     2632 <- z6D_7/2, also 2586
+    #   2612 <- z6D_7/2, also 2586
+    # Atomic floor 0.013 km/s -- negligible, and below every entry in
+    # REST_FLOOR_KMS, which is why they are deliberately NOT added there:
+    # a small floor would turn `velocity_floor_kms`'s honest None into a
+    # near-zero number for UV fits whose other lines still have none.
+    # Rendering at three decimals costs ~0.12 km/s of quantization.
+    ("FeII*2365", 2365.551, NAVE),
+    ("FeII*2396", 2396.355, NAVE),
+    # BLENDED at survey dispersions, and it is the WEAK member: a6D_3/2 ->
+    # z6D_5/2 sits at 2631.831, 31.4 km/s away with a LARGER A-value
+    # (8.16e7 against 6.29e7) and equal NIST intensity. Both lower levels are
+    # populated, so this is astrophysical rather than lab-only. At sigma
+    # 100-150 km/s they are one feature and its centroid is pulled BLUEWARD
+    # of the value here. Do not take a velocity from this line.
+    ("FeII*2612", 2612.653, NAVE),
+    ("FeII*2626", 2626.450, NAVE),
+    ("FeII*2632", 2632.107, NAVE),
     ("MgII2796", 2796.352, NIST),
     ("MgII2803", 2803.531, NIST),
 ]
 
-# Interstellar and wind absorption. NOT emission: these belong in a mask, and
-# no scaled-solar basis reproduces them (DESIGN 17.7's fifth mask family).
+# Interstellar and wind absorption. NOT emission: no scaled-solar basis
+# reproduces them, so they are modeled or masked rather than fitted as gas.
 INTERSTELLAR_UV = [
     ("FeII2344", 2344.213, NIST),
     ("FeII2374", 2374.460, NIST),

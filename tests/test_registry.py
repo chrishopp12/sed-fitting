@@ -1,3 +1,5 @@
+"""The band registry: instrument identity, bandpasses, and stable hashes."""
+
 from __future__ import annotations
 
 import json

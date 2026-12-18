@@ -81,6 +81,7 @@ class FitResult:
     fit_coeffs: np.ndarray | None = None              # (NOBJ, NZ, NTEMP)
     phot_sha256: str | None = None
     photz: object = field(default=None, repr=False, compare=False)
+    clipped: np.ndarray | None = None                 # (NOBJ, NFILT) bool
 
 
 def percentiles_from_lnp(zgrid: np.ndarray, lnp: np.ndarray, *,
@@ -186,6 +187,8 @@ def summarize(result: FitResult) -> Table:
             })
         if result.singles_chi2 is not None:
             row.update(_best_single(result, i))
+        if result.clipped is not None:
+            row["n_clipped"] = int(result.clipped[i].sum())
         rows.append(row)
     return Table(rows=rows)
 
@@ -280,6 +283,8 @@ def _arrays_payload(result: FitResult) -> dict:
         payload["singles_ampl"] = result.singles_ampl
     if result.fit_coeffs is not None:
         payload["fit_coeffs"] = result.fit_coeffs
+    if result.clipped is not None:
+        payload["clipped"] = result.clipped
     for prefix, seds in (("sed", result.seds),
                          ("sed_fixed", result.seds_fixed)):
         for i, sed in enumerate(seds):
@@ -353,4 +358,5 @@ def load_run(run_dir: str | Path) -> FitResult:
         singles_chi2=arrays.get("singles_chi2"),
         singles_ampl=arrays.get("singles_ampl"),
         fit_coeffs=arrays.get("fit_coeffs"),
+        clipped=arrays.get("clipped"),
     )

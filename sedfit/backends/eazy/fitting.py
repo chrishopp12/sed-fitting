@@ -19,7 +19,7 @@ Data products (per run directory):
   summary.csv / arrays.npz [/ singles.csv]
 
 Requirements:
-  - numpy, pandas, astropy; eazy (lazy import)
+  - numpy, pandas; astropy via eazy.results; eazy (lazy import)
 
 Notes:
   - The floor is applied once, in core policy: SYS_ERR is pinned to 0.
@@ -52,6 +52,8 @@ from sedfit.backends.eazy.templates import prepare_templates_param, resolve_tef
 from sedfit.core.policy import MISSING_SENTINEL, PolicyResult
 
 if TYPE_CHECKING:
+    from eazy.photoz import TemplateGrid
+
     from sedfit.core.registry import Registry
 
 # ------------------------------------
@@ -318,7 +320,7 @@ def run_official(
 
 
 def _reusable_tempfilt(cfg: dict, grid_from: FitResult, bands: list[str],
-                       phot_sha256: str | None):
+                       phot_sha256: str | None) -> TemplateGrid:
     """Validate a previous run's template grid for reuse.
 
     Reuse is legal only between fits of identical photometry bytes:

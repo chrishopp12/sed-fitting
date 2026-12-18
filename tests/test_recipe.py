@@ -1,9 +1,11 @@
+"""Recipe parsing: roles, source legality, and strict keys."""
+
 from __future__ import annotations
 
 import pytest
 
 from sedfit.core.recipe import DEFAULT_MIN_COVERAGE, parse_recipe
-from sedfit.core.spherex import DEFAULT_FLAGS_REJECT
+from sedfit.core.spherex import DEFAULT_FLAGS_REJECT, FLAG_BITS
 
 
 def _tilt() -> dict:
@@ -42,6 +44,44 @@ def test_spherex_tristate() -> None:
     del absent["spherex"]
     recipe = parse_recipe("r", absent)
     assert not recipe.spherex_declared and recipe.spherex is None
+
+
+def _with_cuts(cuts: dict) -> dict:
+    """The tilt recipe with the given SPHEREx cuts."""
+    raw = _tilt()
+    raw["spherex"]["cuts"] = cuts
+    return raw
+
+
+def test_flags_by_name() -> None:
+    """Flag names keep or drop over the default; mistakes are refused."""
+    outlier = 1 << FLAG_BITS["OUTLIER"]
+    hot = 1 << FLAG_BITS["HOT"]
+    cuts = parse_recipe("r", _with_cuts({"flags": {}})).spherex.cuts
+    assert cuts.flags_reject == DEFAULT_FLAGS_REJECT
+    cuts = parse_recipe("r", _with_cuts(
+        {"flags": {"OUTLIER": "drop"}})).spherex.cuts
+    assert cuts.flags_reject == DEFAULT_FLAGS_REJECT | outlier
+    cuts = parse_recipe("r", _with_cuts(
+        {"flags": {"HOT": "keep"}})).spherex.cuts
+    assert cuts.flags_reject == DEFAULT_FLAGS_REJECT & ~hot
+
+    _expect(_with_cuts({"flags": {"WARM": "keep"}}), "unknown flags")
+    _expect(_with_cuts({"flags": {"HOT": True}}), "'keep' or 'drop'")
+    _expect(_with_cuts({"flags": ["HOT"]}), "must map flag names")
+    _expect(_with_cuts({"flags": {"SOURCE": "drop"}}), "every visit")
+    _expect(_with_cuts({"flags": {}, "flags_reject": 0}), "not both")
+
+
+def test_a_split_of_zero_merges_everywhere() -> None:
+    """split_um 0 is accepted; a negative or boolean split is refused."""
+    raw = _tilt()
+    raw["spherex"]["binning"] = {"split_um": 0}
+    assert parse_recipe("r", raw).spherex.binning.split_um == 0
+    for bad in (-1.0, True):
+        raw = _tilt()
+        raw["spherex"]["binning"] = {"split_um": bad}
+        _expect(raw, "non-negative")
 
 
 def _expect(raw: dict, match: str) -> None:
@@ -94,7 +134,7 @@ def test_strict_keys() -> None:
     _expect(bad, "unknown keys")
 
     bad = _tilt()
-    bad["spherex"]["cuts"] = {"flags": 0}
+    bad["spherex"]["cuts"] = {"flag_mask": 0}
     _expect(bad, "unknown keys")
 
     bad = _tilt()

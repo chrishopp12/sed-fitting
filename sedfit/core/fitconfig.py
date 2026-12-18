@@ -52,18 +52,18 @@ ZRED_PRIORS = ("uniform", "normal")
 SAMPLERS = ("dynesty", "emcee")
 STELLAR_LIBRARIES = ("miles", "c3k")
 POLY_WAVE_FRAMES = ("vacuum", "air")
-# "hessian" names what backends/linear actually does -- it inverts a
-# finite-difference curvature, so its errors are symmetric by construction.
-# "delta_chi2" is deliberately absent until something profiles chi2 for real.
+CONTINUUM_MODELS = ("multiplicative", "additive")
+# "hessian" names what backends/linear does -- it inverts a finite-difference
+# curvature, so its errors are symmetric by construction.
 LINEAR_ERROR_METHODS = ("hessian",)
 RESOLUTION_UNITS = ("R", "fwhm_A", "sigma_A", "fwhm_kms", "sigma_kms")
 # No default: all three are defensible and the wrong one is silent. Raising
-# unconditionally refuses roughly half of a MUSE band against either shipped
-# basis, and clamping to zero fits data with templates coarser than it.
+# refuses every band where the library is broader than the instrument, and
+# clamping to zero fits data with templates coarser than it.
 LSF_UNDERSAMPLED = ("raise", "degrade_data", "ignore")
 
 # The backend names are appended rather than listed, so adding a backend is
-# one edit to BACKENDS rather than three scattered literals.
+# one edit to BACKENDS.
 TOP_KEYS_BASE = ("schema_version", "backend", "name", "bands_include",
                  "min_valid_bands", "min_snr_broadband", "err_floor",
                  "mu_lensing", "z_ref", "qa_gates")
@@ -80,7 +80,10 @@ PHOTOMETRY_ONLY_TOP = ("bands_include", "min_valid_bands",
 EAZY_KEYS = ("engine", "mode", "z_min", "z_max", "z_step", "z_step_type",
              "z_fixed", "templates", "template_pattern", "tef", "tef_file",
              "tef_scale", "tef_lnp", "prior", "prior_file", "prior_filter",
-             "fitter", "n_proc", "extra_params", "save_zcoeffs")
+             "fitter", "n_proc", "extra_params", "save_zcoeffs",
+             "clip_channels")
+
+CLIP_KEYS = ("sigma", "rounds", "max_channels")
 
 ZRED_KEYS = ("prior", "mean", "sigma", "bounds")
 SP_PRIOR_TYPES = ("clipped_normal", "uniform")
@@ -106,15 +109,28 @@ LINEAR_KEYS = ("templates", "template_pattern", "template_wave_range",
                "z_min", "z_max", "z_step",
                "sigma_min", "sigma_max", "sigma_step",
                "poly_order", "poly_domain", "poly_wave_frame",
-               "n_poly_iter", "clip_sigma", "error_method",
+               "continuum_model",
+               "n_poly_iter", "clip_sigma", "error_method", "pedestal",
+               "pedestal_estimate", "n_poly_iter_grid",
                "transmission", "gas", "lsf", "template_resolution",
-               "scan", "spectrum")
+               "max_stellar_age", "absorption", "scan", "spectrum")
+# No star is older than the universe at the redshift being trialed, so a
+# template that is becomes a free column with a false label. Declared as a
+# formation redshift and a cosmology because both enter the limit, and both
+# have to reach run_id.
+#
+# `in_scan` applies the limit inside the coarse pass as well, so the basin a
+# scan hands the refine was ranked under the same constraint the refine
+# applies.
+LINEAR_AGE_KEYS = ("z_form", "h0", "omega_m", "in_scan")
+LINEAR_AGE_DEFAULTS = {"z_form": 10.0, "h0": 70.0, "omega_m": 0.3,
+                       "in_scan": True}
 # Required rather than defaulted, every one of them, because a wrong value is
 # SILENT: the fit runs and returns a number that is merely wrong.
 #   templates            the basis is the dominant systematic (as for eazy)
 #   template_wave_range  arms the coverage assertion; a default disarms it
 #   z_min / z_max        no campaign default exists, unlike the eazy block
-#   poly_wave_frame      air vs vacuum moves the amplitudes in the 5th decimal
+#   poly_wave_frame      nothing about a spectrum says which frame it is in
 #   spectrum             a linear fit with no spectrum is nothing
 LINEAR_REQUIRED = ("templates", "template_wave_range", "z_min", "z_max",
                    "poly_wave_frame", "spectrum")
@@ -145,9 +161,29 @@ LINEAR_LSF_KEYS = LINEAR_RESOLUTION_KEYS + ("on_undersampled",)
 # than fixed, because gas columns move the narrowest feature in it by an
 # order of magnitude.
 LINEAR_SCAN_KEYS = ("z_step_coarse", "n_poly_iter_coarse", "sigma_coarse",
-                    "window_steps", "minima_dv_kms")
-LINEAR_GAS_KEYS = ("lines", "sigma_kms", "ratio_locked")
+                    "window_steps", "minima_dv_kms", "rescore_max")
+LINEAR_GAS_KEYS = ("lines", "sigma_kms", "ratio_locked", "ratio_bounded",
+                   "presence_min_significance", "channel_correlation")
 LINEAR_GAS_GROUP_KEYS = ("name", "lines", "ratios")
+LINEAR_GAS_BOUND_KEYS = ("name", "lines", "bounds")
+
+# Collisionally excited doublets whose ratio is bounded by its own low- and
+# high-density asymptotes. Written DENOMINATOR FIRST, because `bounds`
+# constrains lines[1]/lines[0]. Osterbrock & Ferland (2006) Fig 5.3.
+LINEAR_GAS_DENSITY_LIMITS = (
+    ("[SII]", ("[SII]6731", "[SII]6716"), 0.44, 1.45),
+    ("[OII]", ("[OII]3727", "[OII]3730"), 0.35, 1.50),
+)
+# A one-sided bound placed exactly at a physical asymptote rejects half of
+# everything genuinely sitting on it, since noise scatters symmetrically
+# about the edge. The margin is applied ONCE here, so the reported check and
+# the fitted cone cannot use different limits.
+LINEAR_GAS_RATIO_MARGIN = 0.10
+LINEAR_GAS_RATIO_BOUNDED = tuple(
+    {"name": name, "lines": lines,
+     "bounds": (low * (1.0 - LINEAR_GAS_RATIO_MARGIN),
+                high * (1.0 + LINEAR_GAS_RATIO_MARGIN))}
+    for name, lines, low, high in LINEAR_GAS_DENSITY_LIMITS)
 # Ratios fixed by atomic physics -- each pair shares an upper level, so the
 # ratio is set by transition probabilities alone and is independent of
 # temperature, density, abundance and dust. The pair enters as ONE column and
@@ -160,7 +196,10 @@ LINEAR_GAS_GROUP_KEYS = ("name", "lines", "ratios")
 # a group because ratio_locked resolves into run_id.
 RATIO_SOURCES = {
     "[OIII]": "Storey & Zeippen (2000)",
-    "[NII]": "Storey & Zeippen (2000)",
+    # 2.94 is the Galavis, Mendoza & Zeippen (1997) calculation, which NIST
+    # also carries (2.947). Storey & Zeippen's A-ratio gives 3.05 instead,
+    # and moving to it is a separate decision that forks every run id.
+    "[NII]": "Galavis, Mendoza & Zeippen (1997); NIST ASD",
     "[OI]": "Osterbrock & Ferland (2006)",
     "[SIII]": "Osterbrock & Ferland (2006)",
 }
@@ -191,13 +230,16 @@ EAZY_DEFAULTS = {
     "z_min": 0.05, "z_max": 0.16, "z_step": 0.001, "z_step_type": "linear",
     "z_fixed": None,
     "templates": "", "template_pattern": "*_spec.dat",
-    "tef": True, "tef_file": None, "tef_scale": 1.0, "tef_lnp": True,
+    "tef": True, "tef_file": None, "tef_scale": 0.25, "tef_lnp": True,
     "prior": False, "prior_file": None, "prior_filter": None,
     "fitter": "nnls",
     "n_proc": 4,
     "extra_params": {},
     "save_zcoeffs": False,
+    "clip_channels": None,
 }
+
+CLIP_DEFAULTS = {"sigma": 5.0, "rounds": 3, "max_channels": 10}
 
 PROSPECTOR_DEFAULTS = {
     "fit_redshift": True,
@@ -225,6 +267,11 @@ PROSPECTOR_DEFAULTS = {
     "spectrum": None,
 }
 LINEAR_DEFAULTS = {
+    "max_stellar_age": None,
+    # Interstellar and wind absorption, which no scaled-solar stellar basis
+    # reproduces. Same block shape as `gas`; the columns differ only in
+    # sign and in being scaled by the fitted continuum.
+    "absorption": None,
     "template_pattern": "*.dat",
     # ln-lambda sampling of the template grid; must oversample the narrowest
     # broadening kernel the sigma grid can reach.
@@ -235,8 +282,7 @@ LINEAR_DEFAULTS = {
     # light fractions over the band you care about. Prefer an INTERIOR band:
     # the default reaches the outermost grid pixels, where each template was
     # interpolated from the last file rows available, so the light fractions
-    # pick up a little edge behavior. The reference insets by 150 A at the
-    # blue end and 50 A at the red.
+    # pick up a little edge behavior.
     "normalize_range": None,
     "z_step": 4.0e-4,
     "sigma_min": 50.0, "sigma_max": 400.0, "sigma_step": 50.0,
@@ -246,6 +292,46 @@ LINEAR_DEFAULTS = {
     "n_poly_iter": 4,
     "clip_sigma": 4.0,
     "error_method": "hessian",
+    # One free-sign additive column, for a background the extraction
+    # over-removed. Off by default. It is in the hash rather than in
+    # EXECUTION_ONLY because it changes the answer: a fit carrying it is a
+    # different fit, and an identity that hid that would be promising
+    # something false.
+    "pedestal": False,
+    # A percentile of the fitted flux, subtracted before anything else, or
+    # null for none. It is not a model term and it does not need to be
+    # accurate: a spectrum whose background was over-removed only has to
+    # average above zero for the non-negative basis to work at all. It
+    # exists because the SEARCH cannot afford the fitted column.
+    "pedestal_estimate": None,
+    # Chebyshev iterations for the SEARCH, where n_poly_iter is the count for
+    # the fits that produce reported numbers. Null makes them equal.
+    "n_poly_iter_grid": None,
+    # How the Chebyshev enters the model, and it is not a tuning knob -- the
+    # two are different models with different failure modes.
+    #
+    # "multiplicative": model = Cheb(l) * (templates + gas + absorption).
+    #     The templates must supply the whole continuum; with every amplitude
+    #     at zero the model is identically zero. That conscripts them into
+    #     continuum duty at every trial redshift, and since more of a
+    #     template's feature-rich region falls in band at low z, chi2 is drawn
+    #     there for reasons unrelated to the object. Needs `n_poly_iter`
+    #     alternations to converge.
+    #
+    # "additive": model = templates + gas + absorption + Cheb(l).
+    #     The polynomial is its own set of free-sign columns solved WITH the
+    #     amplitudes, so there is no alternation and no coarse/converged gap.
+    #     Zero amplitudes leave a usable continuum, so the templates are
+    #     optional and chi2(z) asks only whether they improve on a smooth
+    #     curve here. Exactly invariant to a constant added to the flux.
+    #     `n_poly_iter` is REPURPOSED rather than ignored: with no polynomial
+    #     to converge it counts the ABSORPTION rounds, which still need the
+    #     fitted continuum before the column can be built. With absorption
+    #     off it does nothing, because one solve is the whole fit.
+    #     `pedestal` is REFUSED, being collinear with the constant term.
+    #
+    # Selecting it changes every fitted value, so it enters run_id.
+    "continuum_model": "additive",
     "transmission": None,
     "gas": None,
     "scan": None,
@@ -254,14 +340,66 @@ LINEAR_DEFAULTS = {
 }
 LINEAR_RESOLUTION_DEFAULTS = {"constant": None, "file": None,
                               "wave_frame": None}
+# `rescore_max` bounds the age limit's re-rank of scan candidates. Re-ranking
+# every minimum a scan returns is an argmin over values carrying the solver's
+# own jitter, which selects the luckiest convergence rather than the physics.
+# It changes the answer, so it lives here and enters run_id like the other
+# search-shape parameters.
 LINEAR_SCAN_DEFAULTS = {"z_step_coarse": None, "n_poly_iter_coarse": 1,
                         "sigma_coarse": None, "window_steps": 10,
-                        "minima_dv_kms": 1000.0}
+                        "minima_dv_kms": 1000.0, "rescore_max": 10}
 LINEAR_SPECTRUM_DEFAULTS = {"err_floor": 0.0, "mask_windows": None}
 # ratio_locked resolves to the concrete groups rather than staying null, so
 # the identity records which ratios were locked instead of deferring to
 # whatever the package shipped that day.
-LINEAR_GAS_DEFAULTS = {"sigma_kms": 100.0, "ratio_locked": None}
+# `ratio_bounded` defaults to OFF where `ratio_locked` defaults to the
+# shipped table: a cone changes every fitted value and must be asked for.
+# Null resolves to the shipped density limits, an empty list bounds nothing.
+# The floor a column must clear before `check_presence` will treat it as a
+# DETECTION. NNLS cannot return a negative amplitude, so a column fed pure
+# noise comes back positive every time and its null is half-normal: reading
+# "amplitude > 0" as "the line is there" makes a coherence check fire on
+# noise, so a set built from "amplitude > 0" is not a detection set. Not a
+# normal-table sigma either -- the active set was chosen by the same data --
+# so read the threshold off an empirical null before quoting a false-positive
+# rate from it.
+# Nearest-neighbor channel correlation, or null to apply none. NULL IS NOT
+# "no correlation" -- it is "not accounted for", and the runner says so when
+# the spectrum declares the term missing. There is deliberately no numeric
+# default: rho is a property of one instrument and one reduction, and a
+# package-level constant would silently apply one cube's measurement to
+# another's data. Same reasoning as `templates` having no default.
+# It is also not a single number per instrument: it can vary with wavelength
+# and with source brightness, so a survey may want more than one value.
+#
+# **THIS FIT IS A SCREENED CONSUMER AND THE DISTINCTION IS NOT COSMETIC.**
+# Only unmasked channels are fitted, and `channel_inflation` sums over
+# adjacent pairs where BOTH members were fitted -- a pair straddling a mask
+# contributes nothing. So the value that belongs here is rho measured WITH
+# the disturbed channels removed.
+#
+# A rho measured unscreened is biased LOW, because a disturbed channel is an
+# isolated excursion between ordinary neighbors and reads as uncorrelated at
+# lag 1. It understates the inflation, which is exactly the shape of error
+# that never announces itself. If a producer ships an unscreened rho,
+# recompute rather than adopt.
+#
+# **AN EMPIRICAL NULL ABSORBS THIS CHOICE FOR THRESHOLDS AND NOT FOR ERRORS**,
+# which decides how hard to chase it. A significance normalized by its own
+# measured null is INVARIANT to rho: the null's sd moves by exactly the factor
+# rho changed, so two estimates of it give the same threshold. What does NOT
+# normalize is a reported flux error, and there the difference is real. So an
+# imperfect rho costs nothing at the detection floor and costs its full size
+# on every quoted uncertainty.
+#
+# AND DO NOT CLIP THE ESTIMATE. Rejecting outliers makes it monotonically
+# worse, because a sky line disturbs its NEIGHBORS, so its residuals are
+# genuinely correlated and clipping removes the signal rather than the noise.
+# A robust estimator is the wrong instrument for this quantity.
+LINEAR_GAS_DEFAULTS = {"sigma_kms": 100.0, "ratio_locked": None,
+                       "ratio_bounded": [],
+                       "presence_min_significance": 3.0,
+                       "channel_correlation": None}
 
 ZRED_DEFAULTS = {"prior": "uniform", "mean": None, "sigma": None,
                  "bounds": [0.0, 1.0]}
@@ -384,6 +522,12 @@ def _parse_eazy(label: str, raw: dict) -> dict:
 
     if not isinstance(cfg["extra_params"], dict):
         raise ValueError(f"{label}.extra_params must be an object")
+    if cfg["clip_channels"] is not None:
+        cfg["clip_channels"] = _parse_clip(f"{label}.clip_channels",
+                                           cfg["clip_channels"])
+        if cfg["engine"] != "quick":
+            raise ValueError(f"{label}: clip_channels is a quick-engine "
+                             f"option; engine 'quick' is the remedy")
 
     if cfg["engine"] == "quick":
         remedy = "engine 'eazy-py' is the remedy"
@@ -396,6 +540,21 @@ def _parse_eazy(label: str, raw: dict) -> dict:
         if cfg["extra_params"]:
             raise ValueError(f"{label}: the quick engine takes no "
                              f"extra_params; {remedy}")
+    return cfg
+
+
+def _parse_clip(label: str, raw: object) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be null or an object")
+    require_keys(label, raw, allowed=CLIP_KEYS, required=())
+    cfg = _materialize(label, raw, CLIP_DEFAULTS)
+    _require_number(f"{label}.sigma", cfg["sigma"], positive=True)
+    for key in ("rounds", "max_channels"):
+        value = cfg[key]
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or value < 1):
+            raise ValueError(f"{label}.{key} must be an integer >= 1, "
+                             f"got {value!r}")
     return cfg
 
 
@@ -524,7 +683,7 @@ def _parse_linear_scan(label: str, raw: dict) -> dict:
     for key in ("z_step_coarse", "sigma_coarse"):
         if cfg[key] is not None:
             _require_number(f"{label}.{key}", cfg[key], positive=True)
-    for key in ("n_poly_iter_coarse", "window_steps"):
+    for key in ("n_poly_iter_coarse", "window_steps", "rescore_max"):
         value = cfg[key]
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{label}.{key} must be an integer >= 1, "
@@ -563,19 +722,40 @@ def _parse_resolution(label: str, raw: dict, *, is_lsf: bool) -> dict:
     return cfg
 
 
-def _parse_linear_gas(label: str, raw: dict) -> dict:
+def _parse_linear_gas(label: str, raw: dict, *,
+                      default_locks: bool = True) -> dict:
+    """Parse a gas-shaped block.
+
+    `default_locks` is False for the ABSORPTION block. The shipped locks
+    are emission doublets sharing an upper level -- [OIII] 2.98, [NII]
+    2.94, [OI] 3.0, [SIII] 2.47 -- and none of them is a statement about
+    interstellar or wind absorption. Applying them to an absorption list
+    is silent rather than wrong, because `GasBasis` ignores a group
+    naming lines the list does not contain, but they enter the RESOLVED
+    config and therefore `run_id`, so a config that omits `ratio_locked`
+    and one that writes `[]` describe the same fit under different
+    identities, and the first describes it falsely.
+    """
     require_keys(label, raw, allowed=LINEAR_GAS_KEYS, required=("lines",))
     cfg = _materialize(label, raw, LINEAR_GAS_DEFAULTS)
     if not isinstance(cfg["lines"], str) or not cfg["lines"].strip():
         raise ValueError(f"{label}.lines must be a packaged list name or a "
                          f"path")
     _require_number(f"{label}.sigma_kms", cfg["sigma_kms"], positive=True)
+    _require_number(f"{label}.presence_min_significance",
+                    cfg["presence_min_significance"], positive=True)
+    if cfg["channel_correlation"] is not None:
+        _require_number(f"{label}.channel_correlation",
+                        cfg["channel_correlation"])
+        if not -1.0 < float(cfg["channel_correlation"]) < 1.0:
+            raise ValueError(f"{label}.channel_correlation must lie in "
+                             f"(-1, 1); it is a correlation coefficient")
 
     if cfg["ratio_locked"] is None:
         cfg["ratio_locked"] = [
             {"name": group["name"], "lines": list(group["lines"]),
              "ratios": list(group["ratios"])}
-            for group in LINEAR_GAS_RATIO_LOCKED]
+            for group in LINEAR_GAS_RATIO_LOCKED] if default_locks else []
     if not isinstance(cfg["ratio_locked"], list):
         raise ValueError(f"{label}.ratio_locked must be null or a list of "
                          f"groups")
@@ -594,12 +774,66 @@ def _parse_linear_gas(label: str, raw: dict) -> dict:
             raise ValueError(f"{where}.ratios must give one value per line")
         for j, ratio in enumerate(ratios):
             _require_number(f"{where}.ratios[{j}]", ratio, positive=True)
+
+    if cfg["ratio_bounded"] is None:
+        cfg["ratio_bounded"] = [
+            {"name": group["name"], "lines": list(group["lines"]),
+             "bounds": list(group["bounds"])}
+            for group in LINEAR_GAS_RATIO_BOUNDED]
+    if not isinstance(cfg["ratio_bounded"], list):
+        raise ValueError(f"{label}.ratio_bounded must be null or a list of "
+                         f"groups")
+    for i, group in enumerate(cfg["ratio_bounded"]):
+        where = f"{label}.ratio_bounded[{i}]"
+        if not isinstance(group, dict):
+            raise ValueError(f"{where} must be an object")
+        require_keys(where, group, allowed=LINEAR_GAS_BOUND_KEYS,
+                     required=LINEAR_GAS_BOUND_KEYS)
+        if not isinstance(group["name"], str) or not group["name"].strip():
+            raise ValueError(f"{where}.name must be a non-empty string")
+        members, bounds = group["lines"], group["bounds"]
+        if not isinstance(members, list) or len(members) != 2:
+            raise ValueError(f"{where}.lines must list exactly two lines, "
+                             f"denominator first")
+        if not isinstance(bounds, list) or len(bounds) != 2:
+            raise ValueError(f"{where}.bounds must give a low and a high")
+        for j, bound in enumerate(bounds):
+            _require_number(f"{where}.bounds[{j}]", bound, positive=True)
+        if bounds[1] <= bounds[0]:
+            raise ValueError(f"{where}.bounds must be increasing, got "
+                             f"{bounds}")
+    return cfg
+
+
+def _parse_linear_age(label: str, raw: dict) -> dict:
+    require_keys(label, raw, allowed=LINEAR_AGE_KEYS, required=())
+    cfg = _materialize(label, raw, LINEAR_AGE_DEFAULTS)
+    _require_number(f"{label}.z_form", cfg["z_form"], positive=True)
+    _require_number(f"{label}.h0", cfg["h0"], positive=True)
+    _require_number(f"{label}.omega_m", cfg["omega_m"], positive=True)
+    if not 0.0 < cfg["omega_m"] < 1.0:
+        raise ValueError(f"{label}.omega_m must lie in (0, 1), got "
+                         f"{cfg['omega_m']}")
+    if not isinstance(cfg["in_scan"], bool):
+        raise ValueError(f"{label}.in_scan must be true or false")
     return cfg
 
 
 def _parse_linear(label: str, raw: dict) -> dict:
     require_keys(label, raw, allowed=LINEAR_KEYS, required=LINEAR_REQUIRED)
     cfg = _materialize(label, raw, LINEAR_DEFAULTS)
+    if cfg["absorption"] is not None:
+        if not isinstance(cfg["absorption"], dict):
+            raise ValueError(f"{label}.absorption must be null or an object")
+        cfg["absorption"] = _parse_linear_gas(f"{label}.absorption",
+                                              cfg["absorption"],
+                                              default_locks=False)
+    if cfg["max_stellar_age"] is not None:
+        if not isinstance(cfg["max_stellar_age"], dict):
+            raise ValueError(f"{label}.max_stellar_age must be null or an "
+                             f"object")
+        cfg["max_stellar_age"] = _parse_linear_age(
+            f"{label}.max_stellar_age", cfg["max_stellar_age"])
     if not str(cfg["templates"]).strip():
         raise ValueError(f"{label}.templates is required: name the template "
                          f"directory explicitly")
@@ -642,6 +876,8 @@ def _parse_linear(label: str, raw: dict) -> dict:
                           positive=True)
     require_enum(f"{label}.poly_wave_frame", cfg["poly_wave_frame"],
                  allowed=POLY_WAVE_FRAMES)
+    require_enum(f"{label}.continuum_model", cfg["continuum_model"],
+                 allowed=CONTINUUM_MODELS)
 
     n_iter = cfg["n_poly_iter"]
     if isinstance(n_iter, bool) or not isinstance(n_iter, int) or n_iter < 1:
@@ -652,6 +888,21 @@ def _parse_linear(label: str, raw: dict) -> dict:
                         positive=True)
     require_enum(f"{label}.error_method", cfg["error_method"],
                  allowed=LINEAR_ERROR_METHODS)
+    if not isinstance(cfg["pedestal"], bool):
+        raise ValueError(f"{label}.pedestal must be true or false, got "
+                         f"{cfg['pedestal']!r}")
+    if cfg["pedestal_estimate"] is not None:
+        pct = _require_number(f"{label}.pedestal_estimate",
+                              cfg["pedestal_estimate"], nonnegative=True)
+        if not 0.0 <= pct < 50.0:
+            raise ValueError(
+                f"{label}.pedestal_estimate is a percentile of the fitted "
+                f"flux and must be in [0, 50), got {pct}")
+    if cfg["n_poly_iter_grid"] is not None:
+        n = cfg["n_poly_iter_grid"]
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            raise ValueError(f"{label}.n_poly_iter_grid must be an integer "
+                             f">= 1 or null, got {n!r}")
 
     if cfg["transmission"] is not None:
         if not isinstance(cfg["transmission"], dict):
@@ -958,7 +1209,12 @@ EXECUTION_ONLY = {
     ("linear", "spectrum"): ("file",),
     ("linear", "transmission"): ("file",),
     # gas.lines is a packaged name or a path; its content is hashed.
-    ("linear", "gas"): ("lines",),
+    # presence_min_significance gates a REPORT and no fitted value, so a
+    # fit carrying a different one is the same fit: it must not move run_id.
+    ("linear", "gas"): ("lines", "presence_min_significance",
+                        "channel_correlation"),
+    ("linear", "absorption"): ("lines", "presence_min_significance",
+                               "channel_correlation"),
     ("linear", "lsf"): ("file",),
     ("linear", "template_resolution"): ("file",),
 }

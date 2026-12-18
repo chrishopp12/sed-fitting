@@ -1,3 +1,5 @@
+"""Instrument stitching: scale factors and the coverage gate."""
+
 from __future__ import annotations
 
 import numpy as np

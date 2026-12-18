@@ -1,3 +1,5 @@
+"""The core imports only the light stack."""
+
 from __future__ import annotations
 
 import ast

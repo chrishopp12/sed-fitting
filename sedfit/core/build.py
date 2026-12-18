@@ -47,7 +47,7 @@ from sedfit.core.sources import (
     read_source_table,
     select_rows,
 )
-from sedfit.core.spherex import default_split_um, ingest
+from sedfit.core.spherex import default_split_um, ingest, kept_flags
 from sedfit.core.stitch import measure_scale
 from sedfit.core.table import COLUMNS, write_sed_table
 
@@ -330,8 +330,10 @@ def build_target(
     spherex_meta: dict | None = None
     if recipe.spherex is not None and target.spherex is not None:
         split_um = recipe.spherex.binning.split_um
+        split_from = "recipe"
         if split_um is None:
             split_um = default_split_um(target.z_ref)
+            split_from = "z_ref"
         spectrum, counts = ingest(
             target.spherex.table, split_um=split_um,
             fit_ql_max=recipe.spherex.cuts.fit_ql_max,
@@ -346,8 +348,10 @@ def build_target(
             "provenance": target.spherex.provenance,
             "cuts": {"fit_ql_max": recipe.spherex.cuts.fit_ql_max,
                      "flags_reject": recipe.spherex.cuts.flags_reject,
+                     "flags_kept": list(kept_flags(
+                         recipe.spherex.cuts.flags_reject)),
                      "drop_local_bkg": recipe.spherex.cuts.drop_local_bkg},
-            "binning": {"split_um": split_um,
+            "binning": {"split_um": split_um, "split_from": split_from,
                         "blue_merge_dlam_um":
                             recipe.spherex.binning.blue_merge_dlam_um,
                         "red_bin_resolution":

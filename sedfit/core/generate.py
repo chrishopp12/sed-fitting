@@ -88,7 +88,7 @@ STATUS_PARTIAL = "partial"
 # Inputs
 # ------------------------------------
 
-def sanitize_label(name: str) -> str:
+def target_stem(name: str) -> str:
     """Reduce a target name to a filesystem-safe output stem.
 
     Non-word characters collapse to underscores. The stem is the same
@@ -104,6 +104,13 @@ def sanitize_label(name: str) -> str:
     -------
     stem : str
         The output stem, or 'target' if nothing survives.
+
+    Notes
+    -----
+    `sedphot.resolve.sanitize_label` implements the same rule, so a target
+    names its files identically in both packages. The two are separate
+    definitions with no shared source: changing one silently diverges the
+    stems, and nothing tests the correspondence.
     """
     label = re.sub(r"[^\w+-]+", "_", name.strip()).strip("_")
     return label or "target"
@@ -180,7 +187,7 @@ def read_sample_catalog(path: str | Path) -> tuple[list[dict], str]:
         # The label is the product filename stem and the roster prefix, so
         # one identifier names a target's files everywhere. Default it from
         # the name: dir is optional and may point anywhere.
-        stem = (row.get("label") or "").strip() or sanitize_label(name)
+        stem = (row.get("label") or "").strip() or target_stem(name)
         try:
             ra_deg = float(row[position[0]])
             dec_deg = float(row[position[1]])

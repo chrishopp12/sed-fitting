@@ -20,14 +20,21 @@ Requirements:
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from sedpy.observate import Filter
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 class ExactFilter(Filter):
     """A Filter whose default (hires) projection is redirected to the
     fixed-grid obj_counts_lores."""
 
-    def obj_counts_hires(self, sourcewave, sourceflux, **extras):
+    def obj_counts_hires(self, sourcewave: np.ndarray,
+                         sourceflux: np.ndarray,
+                         **extras) -> np.ndarray | float:
         """Project on the filter's fixed grid, not the source grid."""
         return self.obj_counts_lores(sourcewave, sourceflux)
 

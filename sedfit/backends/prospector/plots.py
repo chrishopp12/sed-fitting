@@ -10,7 +10,7 @@ SED figure at the MAP -- rebuilt self-containedly from a run directory
 state).
 
 Requirements:
-  - numpy, matplotlib, corner; prospect + fsps for the MAP SED
+  - numpy, pandas, matplotlib, corner; prospect + fsps for the MAP SED
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ from sedfit.analysis.plots import SEDPlotData, sed_figure
 from sedfit.backends.prospector.results import FitResult
 
 if TYPE_CHECKING:
+    from prospect.models import SpecModel
+    from prospect.sources import CSPSpecBasis, FastStepBasis
+
     from sedfit.core.registry import Registry
 
 
@@ -100,7 +103,9 @@ def _phot_view(obs: dict) -> dict:
     return view
 
 
-def map_sed_plot_data(cfg: dict, obs: dict, model, sps, map_theta, *,
+def map_sed_plot_data(cfg: dict, obs: dict, model: SpecModel,
+                      sps: CSPSpecBasis | FastStepBasis,
+                      map_theta: np.ndarray, *,
                       registry: Registry) -> SEDPlotData:
     """The unified figure's contents at the MAP, from live fit objects."""
     from sedfit.backends.prospector.obs import UJY_PER_MAGGIE
@@ -166,7 +171,9 @@ def map_sed_plot_data(cfg: dict, obs: dict, model, sps, map_theta, *,
     )
 
 
-def plot_spectrum_fit(cfg: dict, obs: dict, model, sps, map_theta,
+def plot_spectrum_fit(cfg: dict, obs: dict, model: SpecModel,
+                      sps: CSPSpecBasis | FastStepBasis,
+                      map_theta: np.ndarray,
                       save_path: str | Path) -> Path:
     """Observed spectrum against the calibrated MAP model.
 
@@ -229,7 +236,8 @@ def plot_spectrum_fit(cfg: dict, obs: dict, model, sps, map_theta,
 
 
 def plot_run(run_dir: str | Path, result: FitResult, cfg: dict, obs: dict,
-             model, sps, *, registry: Registry) -> list[Path]:
+             model: SpecModel, sps: CSPSpecBasis | FastStepBasis, *,
+             registry: Registry) -> list[Path]:
     """Corner, trace, and MAP-SED figures from live fit objects, plus
     the spectrum-fit figure on joint fits."""
     plots = Path(run_dir) / "plots"

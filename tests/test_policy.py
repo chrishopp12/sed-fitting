@@ -1,10 +1,12 @@
+"""Data policy: error floors, quality gates, and lensing magnification."""
+
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from sedfit.core.policy import apply_policy, resolve_floors
+from sedfit.core.policy import apply_policy
 from sedfit.core.registry import load_registry
 from sedfit.core.table import COLUMNS
 

@@ -1,3 +1,5 @@
+"""Table assembly: reference frames, stitching, tilting, dereddening."""
+
 from __future__ import annotations
 
 import json
@@ -66,6 +68,12 @@ RECIPES = {
                      "sources": [{"source": "galex", "role": "stitch"}],
                      "spherex": {}},
     "raw_spherex": {"reference": "spherex", "sources": [], "spherex": {}},
+    "tilt2_split": {"reference": "anchors",
+                    "sources": [{"source": "wise1", "role": "anchor"},
+                                {"source": "wise2", "role": "anchor"},
+                                {"source": "legacy", "role": "stitch"},
+                                {"source": "galex", "role": "float"}],
+                    "spherex": {"binning": {"split_um": 2.6544}}},
 }
 
 

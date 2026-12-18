@@ -11,14 +11,19 @@ Requirements:
     numpy, scipy
 
 Notes:
-    Templates are rest VACUUM. Rationale in DESIGN.md sections 16 and 17.
+    Templates are rest VACUUM.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
+
+if TYPE_CHECKING:
+    from sedfit.backends.linear.lsf import LineSpread
 
 C_KMS = 299792.458
 
@@ -29,10 +34,47 @@ _KERNEL_MARGIN_LN = 4e-3
 
 _CONV_CACHE_MAX = 8
 
+# The age a template header declares, written by tools/make_ssp_templates.py.
+# A set that does not declare one cannot carry an age constraint.
+_TAGE = re.compile(r"tage\s+([0-9.]+)\s*Gyr")
+_HEADER_LINES = 8
+
+# Hubble time in Gyr for H0 = 1 km/s/Mpc.
+_HUBBLE_GYR = 977.792221
+
+
+def age_of_universe_gyr(redshift: np.ndarray | float, *, h0: float = 70.0,
+                        omega_m: float = 0.3) -> np.ndarray:
+    """Cosmic time at `redshift` for flat matter + Lambda, in Gyr.
+
+    Closed form rather than an integral, and exact for the model: radiation
+    matters only above z ~ 100, far outside any redshift a template basis is
+    scanned over. Keeps the fit free of a cosmology dependency.
+    """
+    if not 0.0 < omega_m < 1.0:
+        raise ValueError(f"omega_m must lie in (0, 1), got {omega_m}")
+    if h0 <= 0:
+        raise ValueError(f"h0 must be positive, got {h0}")
+    lam = 1.0 - omega_m
+    z = np.asarray(redshift, float)
+    return ((2.0 / 3.0) * (_HUBBLE_GYR / h0) / np.sqrt(lam)
+            * np.arcsinh(np.sqrt(lam / omega_m) * (1.0 + z) ** -1.5))
+
+
+def _declared_age(path: Path) -> float | None:
+    with open(path, "r") as handle:
+        for _ in range(_HEADER_LINES):
+            line = handle.readline()
+            if not line or not line.startswith("#"):
+                break
+            found = _TAGE.search(line)
+            if found:
+                return float(found.group(1))
+    return None
+
 # gaussian_filter1d truncates at 4 sigma, so a kernel wider than a quarter of
 # the grid spans the whole of it. Cost is linear in sigma with no natural
-# bound -- 3.8 ms at 250 km/s against 6 s at 3.4e5 on a 15 km/s grid -- so a
-# degenerate fit that walks sigma up stalls rather than failing.
+# bound, so a degenerate fit that walks sigma up stalls rather than failing.
 _MAX_KERNEL_FRACTION = 0.25
 
 
@@ -68,6 +110,7 @@ class TemplateBasis:
                 raise ValueError(f"{path.name} does not cover {wave_range}")
             rows.append(np.interp(np.exp(self.lnw), wave[keep], flam[keep]))
         flam = np.asarray(rows)
+        self.ages_gyr = [_declared_age(path) for path in self.paths]
 
         grid = np.exp(self.lnw)
         band = (grid > normalize_range[0]) & (grid < normalize_range[1])
@@ -78,12 +121,37 @@ class TemplateBasis:
         self._conv_cache: dict[float, np.ndarray] = {}
 
     @property
+    def ages_known(self) -> bool:
+        """Whether every template declares an age in its header."""
+        return bool(self.ages_gyr) and all(a is not None for a in self.ages_gyr)
+
+    def older_than(self, limit_gyr: float) -> np.ndarray:
+        """Mask of templates whose declared age exceeds `limit_gyr`."""
+        if not self.ages_known:
+            missing = [n for n, a in zip(self.names, self.ages_gyr)
+                       if a is None]
+            raise ValueError(
+                f"an age constraint needs every template to declare 'tage "
+                f"<N> Gyr' in its header; {len(missing)} do not, first "
+                f"{missing[0]!r}")
+        return np.asarray(self.ages_gyr, float) > float(limit_gyr)
+
+    @property
     def n_templates(self) -> int:
         return self.flam.shape[0]
 
     def convolved(self, sigma_kms: float) -> np.ndarray:
         """The basis broadened to `sigma_kms`, cached."""
         samples = float(sigma_kms) / (self.dln * C_KMS)
+        # A negative dispersion is reachable: `_polish` is only bounded when
+        # the caller passes `sigma_bounds`, and without them Nelder-Mead may
+        # step below zero on a badly conditioned surface. scipy's own message
+        # for that is "Radius must be a nonnegative integer", which names
+        # neither the quantity nor the caller.
+        if not (np.isfinite(sigma_kms) and sigma_kms > 0):
+            raise ValueError(
+                f"dispersion must be finite and positive, got {sigma_kms!r}; "
+                f"an unbounded polish can reach this, so pass sigma_bounds")
         if samples > _MAX_KERNEL_FRACTION * self.lnw.size:
             raise ValueError(
                 f"sigma {float(sigma_kms):.0f} km/s is a broadening kernel of "
@@ -100,10 +168,10 @@ class TemplateBasis:
 
     def design(self, wave_vac_obs: np.ndarray, redshift: float,
                sigma_kms: float, *, check: np.ndarray | None = None,
-               lsf=None) -> np.ndarray:
+               lsf: LineSpread | None = None) -> np.ndarray:
         """(NTEMP, npix) template rows at the observed vacuum wavelengths.
 
-        Coverage is asserted over `check` — the fit mask, or every pixel when
+        Coverage is asserted over `check` -- the fit mask, or every pixel when
         None. Pixels outside it may leave the grid and are clamped, so masked
         diagnostics do not raise.
 

@@ -1,3 +1,5 @@
+"""The package's declared version."""
+
 from __future__ import annotations
 
 import sedfit

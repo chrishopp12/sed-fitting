@@ -1,11 +1,19 @@
+"""The eazy backend: the official closure and the quick engine beside it."""
+
 from __future__ import annotations
 
-import numpy as np
+from typing import TYPE_CHECKING
+
 import pandas as pd
 import pytest
 from synthetic import (BANDS, PACKAGED_TEMPLATES as _PACKAGED, REG, Z_TRUE,
                        fake_templates as _fake_templates,
                        synth_frame as _synth_frame)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from sedfit.backends.eazy.results import FitResult
 
 pytest.importorskip("eazy")
 
@@ -193,3 +201,52 @@ def test_naming_a_set_matches_naming_its_path() -> None:
     by_path = content_digests({"templates": str(_PACKAGED),
                                "template_pattern": "*.dat", "tef": False})
     assert by_name == by_path
+
+
+def _quick_clip_run(
+        tmp_path: Path,
+        scales: dict[str, float],
+        clip: dict | None,
+    ) -> FitResult:
+    """The synthetic galaxy with some bands scaled, fit by the quick engine."""
+    tmp_path.mkdir()
+    frame = _synth_frame()
+    for band, scale in scales.items():
+        row = frame["band"] == band
+        frame.loc[row, ["flux_uJy", "flux_err_uJy"]] *= scale
+    cfg = _config(tmp_path, engine="quick", clip_channels=clip)
+    policy = apply_policy(frame, registry=REG, min_valid_bands=4,
+                          min_snr_broadband=0.0, err_floor=0.0)
+    return run_quick(cfg, frame, policy, tmp_path / "run", registry=REG)
+
+
+def test_quick_clips_a_channel_far_off_the_fit(tmp_path: Path) -> None:
+    """A band 7 sigma high is dropped, and the fit of the rest is exact."""
+    kept = _quick_clip_run(tmp_path / "kept", {"WISE_W1": 1.1}, None)
+    assert kept.clipped is None
+    assert int(kept.nusefilt[0]) == len(BANDS)
+    assert float(kept.chi2_best[0]) > 25.0
+
+    clipped = _quick_clip_run(tmp_path / "clipped", {"WISE_W1": 1.1},
+                              {"sigma": 5.0})
+    dropped = [band for band, gone in zip(clipped.bands, clipped.clipped[0])
+               if gone]
+    assert dropped == ["WISE_W1"]
+    assert int(clipped.nusefilt[0]) == len(BANDS) - 1
+    assert float(clipped.chi2_best[0]) < 5.0
+    assert abs(float(clipped.z_chi2[0]) - Z_TRUE) <= 0.011
+
+    summary = pd.read_csv(tmp_path / "clipped" / "run" / "summary.csv")
+    assert int(summary.loc[0, "n_clipped"]) == 1
+    back = load_run(tmp_path / "clipped" / "run")
+    assert (back.clipped == clipped.clipped).all()
+
+
+def test_quick_clip_stops_at_its_channel_cap(tmp_path: Path) -> None:
+    """A round that would drop more than max_channels drops nothing."""
+    far = {"WISE_W1": 1.1, "CFHT_z": 0.9}
+    capped = _quick_clip_run(tmp_path / "capped", far,
+                             {"sigma": 5.0, "max_channels": 1})
+    assert not capped.clipped.any()
+    both = _quick_clip_run(tmp_path / "both", far, {"sigma": 5.0})
+    assert int(both.clipped.sum()) == 2

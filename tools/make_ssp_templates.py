@@ -21,7 +21,6 @@ Requirements:
 
 Notes:
     `--check` compares against the shipped grid and writes nothing.
-    Rationale in DESIGN.md.
 """
 from __future__ import annotations
 
@@ -201,9 +200,11 @@ def _spectrum(pop, age: float) -> np.ndarray:
 # Commands
 # ------------------------------------
 def generate(pop, libraries: tuple[str, str], version: str,
-             out_dir: Path, check: bool) -> int:
+             out_dir: Path, check: bool, ages=None) -> int:
+    ages = list(AGES_GYR if ages is None else ages)
     imf_type = int(pop.params["imf_type"])
     print(f"fsps {version}, libraries {libraries}, imf_type {imf_type}")
+    print(f"{len(ages)} ages: {' '.join(f'{a:g}' for a in ages)}")
     if not check:
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -211,7 +212,7 @@ def generate(pop, libraries: tuple[str, str], version: str,
     grid_wave = None
     for logzsol in LOGZSOL:
         pop.params["logzsol"] = logzsol
-        for age in AGES_GYR:
+        for age in ages:
             table = _spectrum(pop, age)
             grid_wave = table[:, 0]
             name = _filename(libraries, age, logzsol)
@@ -244,7 +245,7 @@ def generate(pop, libraries: tuple[str, str], version: str,
     else:
         resolution_path.write_text(resolution)
 
-    count = len(AGES_GYR) * len(LOGZSOL) + 1
+    count = len(ages) * len(LOGZSOL) + 1
     if check:
         if mismatched:
             print(f"{len(mismatched)}/{count} differ from the shipped grid:")
@@ -265,11 +266,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None,
                         help="override the destination [default: the shipped "
                              "directory for the active library]")
+    parser.add_argument("--ages", default=None,
+                        help="age grid in Gyr: a comma-separated list, or "
+                             "'log:<lo>:<hi>:<n>' for n log-spaced ages "
+                             "[default: the shipped AGES_GYR]")
     args = parser.parse_args(argv)
+
+    ages = None
+    if args.ages:
+        if args.ages.startswith("log:"):
+            lo, hi, n = args.ages.split(":")[1:]
+            ages = [round(float(a), 2)
+                    for a in np.geomspace(float(lo), float(hi), int(n))]
+        else:
+            ages = [float(a) for a in args.ages.split(",")]
 
     pop, libraries, version = _population()
     out_dir = args.out_dir or DATA / f"ssp_{libraries[1]}"
-    return generate(pop, libraries, version, out_dir, args.check)
+    return generate(pop, libraries, version, out_dir, args.check, ages=ages)
 
 
 if __name__ == "__main__":

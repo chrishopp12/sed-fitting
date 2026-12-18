@@ -8,29 +8,37 @@ One resolved `linear` config plus one prepared spectrum in, one staged run
 directory out: the config echo, the spectrum bytes and their sidecar, the
 machinery stamps, and the fit itself.
 
-Not reached through `jobs.py`, which is photometry-first at five gates. The
-caller supplies the spectrum and the output directory; there is no roster, no
-recipe, and no central manifest.
+The caller supplies the spectrum and the output directory: there is no
+roster, no recipe, and no central manifest.
 
 Requirements:
     numpy (plus astropy and pandas through core.spectrum)
 
 Notes:
-    Rationale in DESIGN.md sections 16 and 17.
+    Input flux is f_nu in microjanskys and is converted to f_lambda at the
+    run boundary, so every fitted amplitude is in FLAM_UNIT.
 """
 from __future__ import annotations
 
 import json
 import platform
 import warnings
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 
 import sedfit
-from sedfit.backends.linear.basis import TemplateBasis
-from sedfit.backends.linear.fitting import fit_spectrum, scan_spectrum
+from sedfit.backends.linear.basis import TemplateBasis, age_of_universe_gyr
+from sedfit.backends.linear.fitting import (
+    LinearFit,
+    SpectrumScan,
+    fit_spectrum,
+    measure_absorption,
+    measure_gas,
+    scan_spectrum,
+)
 from sedfit.backends.linear.lsf import (
     LineSpread,
     Resolution,
@@ -41,6 +49,8 @@ from sedfit.backends.linear.gas import (
     read_line_list,
     resolve_line_list,
 )
+from sedfit.backends.linear.physics import (check_presence,
+                                            presence_coverage)
 from sedfit.core.fitconfig import hash_projection
 from sedfit.core.provenance import git_state, run_id as make_run_id, sha256_file
 from sedfit.core.runs import finalize_run, now_iso, stage_run
@@ -48,24 +58,17 @@ from sedfit.core.spectrum import Spectrum, apply_spectrum_policy, vac_to_air
 
 
 # The internal fit unit, 1e-18 erg/s/cm^2/A. core.spectrum delivers f_nu in
-# microjanskys while the template files are f_lambda, so the data is converted
-# rather than left for the multiplicative polynomial to absorb a lambda^2.
+# microjanskys while the template files are f_lambda, so the data is
+# converted at the run boundary and every amplitude carries a stated unit.
 # FLAM_PER_UJY converts at each wavelength: f_lambda = f_nu * c / lambda^2,
 # with c in Angstrom/s and the 1e-29 taking microjanskys to cgs f_nu. The
-# trailing 1e18 puts the result on the reference fit's scale.
-#
-# Measured, not assumed (DESIGN.md 16.4b): skipping the conversion changes
-# almost nothing -- an 8th-order Chebyshev absorbs lambda^2 nearly exactly,
-# and scaling flux and error together leaves the weighting untouched. The
-# reasons to convert are that amplitudes then carry a stated unit and that
-# the reference fits f_lambda, so bit-identity requires it.
+# trailing 1e18 puts the result on the 1e-18 erg/s/cm^2/A scale.
 _C_ANGSTROM_PER_S = 2.99792458e18
 FLAM_PER_UJY = 1e-29 * _C_ANGSTROM_PER_S * 1e18
 FLAM_UNIT = "1e-18 erg/s/cm2/A"
 
 # One append-only row per run, in the output directory beside the run
-# directories -- the split jobs.py has between a run's own manifest.json and
-# the roster's central manifest.
+# directories, alongside each run's own manifest.json.
 MANIFEST_NAME = "manifest.jsonl"
 
 
@@ -81,10 +84,79 @@ def resolve_templates(linear_cfg: dict) -> list[Path]:
     return paths
 
 
+def channel_correlation_state(resolved: dict,
+                              spectrum: Spectrum) -> bool | None:
+    """Check the channel-correlation term against whatever the spectrum
+    declares. Returns the declaration, or None if it made none.
+
+    TWO CHECKS THAT MUST NOT SHARE A CONDITION, because only one of them
+    needs a producer's vocabulary:
+
+    - **null rho is flagged unconditionally.** A matched filter combines
+      channels; if the correlation between them is not accounted for, every
+      significance is overstated. That is true of any resampled spectrum from
+      any instrument, so the warning cannot be made to depend on a key some
+      particular producer happened to write. `null` means NOT CONSIDERED;
+      set `0.0` to declare it considered and negligible, which silences this.
+
+    - **double application is refused**, and that DOES need the declaration:
+      only the producer can say whether the term is already in `flux_err`.
+      This is the one place the package reads a producer-specific schema, and
+      it is optional -- a spectrum that declares nothing simply skips it.
+
+      `container_error_treatment` is a COPY of a container header, so it can
+      be accurate about its source and false about the product carrying it. A
+      header describes the file it is in; a derived product must RESTATE, not
+      inherit. That is why the unset warning above does not depend on this
+      field: if the copy is wrong, the loud path still fires.
+
+    Keeping them apart matters because the first check is the one that fires
+    in practice, and hanging it off a foreign key would let a rename switch
+    it off in silence.
+    """
+    gas = (resolved.get("linear") or {}).get("gas")
+    if gas is None:
+        return None
+    rho = gas.get("channel_correlation")
+    provenance = getattr(spectrum, "provenance", None) or {}
+    block = provenance.get("container_error_treatment")
+    declared = None
+    if isinstance(block, dict):
+        contract = block.get("err_contract")
+        if isinstance(contract, dict) and "ERRCHAN" in contract:
+            declared = contract["ERRCHAN"]
+        else:
+            # The block exists, so the producer meant to say something and
+            # this reader cannot find it. Silence here would be a rename
+            # switching off the guard below without a word.
+            warnings.warn(
+                "the spectrum carries `container_error_treatment` but no "
+                "`err_contract.ERRCHAN` inside it, so whether its errors "
+                "already include channel correlation could not be read. The "
+                "schema has moved; the double-application guard is OFF.",
+                RuntimeWarning, stacklevel=2)
+    if declared is True and rho is not None:
+        raise ValueError(
+            "linear.gas.channel_correlation is set but the spectrum declares "
+            "ERRCHAN = True, meaning its errors already carry channel "
+            "correlation. Applying it again reports the square of the "
+            "inflation; drop one.")
+    if rho is None:
+        warnings.warn(
+            "linear.gas.channel_correlation is null, so channel correlation "
+            "is not accounted for and every reported significance is "
+            "overstated -- a matched filter combines channels, which is "
+            "exactly what the term covers. Measure it for this instrument "
+            "and reduction and set it, or set 0.0 to declare it negligible.",
+            RuntimeWarning, stacklevel=2)
+    return declared
+
+
 def content_digests(paths: list[Path], spectrum: Spectrum,
                     transmission_cfg: dict | None = None,
                     gas_cfg: dict | None = None,
-                    resolution_cfg: dict | None = None) -> dict:
+                    resolution_cfg: dict | None = None,
+                    absorption_cfg: dict | None = None) -> dict:
     """Content hashes for the projection: templates, spectrum, and every
     curve a config points at rather than states."""
     digests = {"templates": {p.name: sha256_file(p)[:16] for p in paths},
@@ -94,6 +166,9 @@ def content_digests(paths: list[Path], spectrum: Spectrum,
     if gas_cfg is not None:
         digests["lines"] = sha256_file(
             resolve_line_list(gas_cfg["lines"]))[:16]
+    if absorption_cfg is not None:
+        digests["absorption_lines"] = sha256_file(
+            resolve_line_list(absorption_cfg["lines"]))[:16]
     for field, path in (resolution_cfg or {}).items():
         digests[field] = sha256_file(path)[:16]
     return digests
@@ -165,10 +240,58 @@ def build_gas(linear_cfg: dict) -> GasBasis | None:
         return None
     return GasBasis(read_line_list(resolve_line_list(gas_cfg["lines"])),
                     sigma_kms=gas_cfg["sigma_kms"],
-                    ratio_locked=gas_cfg["ratio_locked"])
+                    ratio_locked=gas_cfg["ratio_locked"],
+                    ratio_bounded=gas_cfg["ratio_bounded"])
 
 
-def band_coverage(gas, wave_vac: np.ndarray,
+def build_age_limit(linear_cfg: dict, basis: TemplateBasis
+                    ) -> Callable[[float], float] | None:
+    """Oldest star allowed at a trial redshift, or None when unconstrained.
+
+    Refuses up front rather than at the first trial redshift: a basis whose
+    templates do not declare an age cannot carry the constraint, and finding
+    that out mid-scan wastes the scan.
+    """
+    cfg = linear_cfg["max_stellar_age"]
+    if cfg is None:
+        return None
+    basis.older_than(0.0)
+    formed = float(age_of_universe_gyr(cfg["z_form"], h0=cfg["h0"],
+                                       omega_m=cfg["omega_m"]))
+
+    def limit(redshift: float) -> float:
+        return max(float(age_of_universe_gyr(
+            redshift, h0=cfg["h0"], omega_m=cfg["omega_m"])) - formed, 0.0)
+
+    return limit
+
+
+def build_absorption(linear_cfg: dict) -> GasBasis | None:
+    """The interstellar absorption columns a config describes, or None.
+
+    The same GasBasis the emission lines use: identical profile machinery,
+    and the sign and the continuum scaling are applied in `fit_at`, not here.
+    """
+    cfg = linear_cfg["absorption"]
+    if cfg is None:
+        return None
+    return GasBasis(read_line_list(resolve_line_list(cfg["lines"])),
+                    sigma_kms=cfg["sigma_kms"],
+                    ratio_locked=cfg["ratio_locked"],
+                    ratio_bounded=cfg["ratio_bounded"])
+
+
+def undersampling_report(prepared: dict, fit: LinearFit) -> dict | None:
+    """What the fit's own LSF policy could not correct, at its redshift.
+
+    None when the config declares no LSF, which is a different statement
+    from a fraction of zero.
+    """
+    lsf = prepared["lsf"]
+    return None if lsf is None else lsf.undersampling(fit.redshift)
+
+
+def band_coverage(gas: GasBasis | None, wave_vac: np.ndarray,
                   z_min: float, z_max: float) -> dict:
     """What the spectrum's own range does to the gas basis over a scan.
 
@@ -213,6 +336,35 @@ def band_coverage(gas, wave_vac: np.ndarray,
     return groups
 
 
+def dispersion_grid(sigma_min: float, sigma_max: float,
+                    sigma_step: float) -> np.ndarray:
+    """The dispersion grid a config declares, never exceeding `sigma_max`.
+
+    The half-step pad exists because `np.arange` is exclusive: it makes the
+    grid include `sigma_max` when `sigma_max` lies ON the grid. When it does
+    not -- `(sigma_max - sigma_min)` not a whole multiple of `sigma_step` --
+    the pad admits a point a whole step PAST it, and (30, 400, 25) ends at
+    405. That point is outside the range the config declares, the fine grid
+    evaluates there, and its presence moves `median(sigma_grid)`, which is the
+    single dispersion `scan_spectrum`'s coarse pass runs at. Clipping is what
+    keeps both inside the declared range.
+
+    Warns when `sigma_max` is unreachable on the grid, because the clip is
+    then silent about a declared bound the search never samples.
+    """
+    grid = np.arange(sigma_min, sigma_max + 0.5 * sigma_step, sigma_step)
+    grid = grid[grid <= sigma_max]
+    if grid.size and grid[-1] < sigma_max:
+        warnings.warn(
+            f"sigma_max {sigma_max:g} is not on the dispersion grid "
+            f"({sigma_min:g} by {sigma_step:g}); the grid stops at "
+            f"{grid[-1]:g} and the search reaches sigma_max only through the "
+            f"Nelder-Mead polish. Choose a step that divides "
+            f"{sigma_max - sigma_min:g} to sample the bound itself.",
+            RuntimeWarning, stacklevel=2)
+    return grid
+
+
 def build_basis(linear_cfg: dict, paths: list[Path]) -> TemplateBasis:
     """The TemplateBasis a linear config describes."""
     wave_range = tuple(linear_cfg["template_wave_range"])
@@ -250,7 +402,21 @@ def plan(resolved: dict, spectrum: Spectrum) -> dict:
     plan : dict
         linear, paths, basis, gas, lsf, digests, run_id, wave_vac,
         flux, error, fitted, poly_wave, poly_domain, transmission,
-        normalize_range.
+        normalize_range, plus the resolved call itself: `data`,
+        `fit_kwargs` and `scan_kwargs`.
+
+    The engine is reachable directly as
+
+        fit_spectrum(*plan["data"], **plan["fit_kwargs"])
+        scan_spectrum(*plan["data"], **plan["scan_kwargs"],
+                      **plan["fit_kwargs"])
+
+    and a caller that assembles those arguments itself instead is writing a
+    second copy of them. `run_id` hashes the config they came from, so a
+    config field the caller then forgets -- `clip_sigma` and `n_poly_iter`
+    are the two that look optional -- makes the identity a promise about a
+    parameter the fit never saw. Build them here or the two can disagree
+    silently.
     """
     if resolved["backend"] != "linear":
         raise ValueError(f"not a linear config: backend is "
@@ -292,27 +458,68 @@ def plan(resolved: dict, spectrum: Spectrum) -> dict:
     paths = resolve_templates(linear)
     basis = build_basis(linear, paths)
     gas = build_gas(linear)
+    absorption = build_absorption(linear)
     digests = content_digests(paths, spectrum, transmission_cfg, linear["gas"],
-                              resolution_paths(linear))
+                              resolution_paths(linear), linear["absorption"])
     rid = make_run_id(hash_projection(resolved, digests=digests))
+    channel_correlation_state(resolved, spectrum)
     coverage = band_coverage(gas, wave_vac, float(linear["z_min"]),
                              float(linear["z_max"]))
     for name, info in coverage.items():
         if info["inert"]:
+            tied = "bound" if "|" in name else "lock"
             warnings.warn(
-                f"ratio-locked group {name!r} never has both members in "
+                f"ratio-tied group {name!r} never has both members in "
                 f"{wave_vac.min():.1f}-{wave_vac.max():.1f} A over z "
-                f"{linear['z_min']}-{linear['z_max']}: the lock constrains "
+                f"{linear['z_min']}-{linear['z_max']}: the {tied} constrains "
                 f"nothing and its reported flux is extrapolated through an "
-                f"assumed ratio. Drop it from gas.ratio_locked.",
+                f"assumed ratio. Drop it from gas.ratio_{tied}ed.",
                 RuntimeWarning, stacklevel=2)
+    fit_kwargs = dict(
+        redshift_grid=np.arange(linear["z_min"], linear["z_max"],
+                                linear["z_step"]),
+        sigma_grid=dispersion_grid(linear["sigma_min"], linear["sigma_max"],
+                                   linear["sigma_step"]),
+        poly_order=linear["poly_order"], poly_domain=poly_domain,
+        poly_wave=poly_wave, transmission=transmission,
+        n_poly_iter=linear["n_poly_iter"], clip_sigma=linear["clip_sigma"],
+        gas=gas, lsf=lsf, pedestal=linear["pedestal"],
+        n_poly_iter_grid=linear["n_poly_iter_grid"],
+        # Under `additive` the polynomial is solved WITH the amplitudes, so
+        # the n_poly_iter family is inert there and the coarse pass computes
+        # the same model as the final fit.
+        continuum_model=linear["continuum_model"],
+        # Computed here rather than inside the engine so the value that was
+        # actually subtracted is a property of the plan, visible in fit.json
+        # and hashed like everything else the fit saw.
+        pedestal_fixed=(None if linear["pedestal_estimate"] is None
+                        else float(np.percentile(
+                            flux[fitted], linear["pedestal_estimate"]))),
+        # The config declares the range, and this is what puts it in front
+        # of the simplex.
+        sigma_bounds=(linear["sigma_min"], linear["sigma_max"]),
+        age_limit=build_age_limit(linear, basis),
+        absorption=absorption)
+    scan_cfg = linear["scan"]
+    scan_kwargs = None if scan_cfg is None else dict(
+        z_step_coarse=scan_cfg["z_step_coarse"],
+        n_poly_iter_coarse=scan_cfg["n_poly_iter_coarse"],
+        sigma_coarse=scan_cfg["sigma_coarse"],
+        window_steps=scan_cfg["window_steps"],
+        minima_dv_kms=scan_cfg["minima_dv_kms"],
+        rescore_max=scan_cfg["rescore_max"],
+        age_limit_in_scan=bool(linear["max_stellar_age"]
+                               and linear["max_stellar_age"]["in_scan"]))
+
     return {"linear": linear, "paths": paths, "basis": basis, "gas": gas,
-            "lsf": lsf, "band_coverage": coverage,
+            "lsf": lsf, "absorption": absorption, "band_coverage": coverage,
             "digests": digests, "run_id": rid, "wave_vac": wave_vac,
             "flux": flux, "error": error, "fitted": fitted,
             "poly_wave": poly_wave, "poly_domain": poly_domain,
             "transmission": transmission,
-            "normalize_range": basis.normalize_range}
+            "normalize_range": basis.normalize_range,
+            "data": (wave_vac, flux, error, fitted, basis),
+            "fit_kwargs": fit_kwargs, "scan_kwargs": scan_kwargs}
 
 
 def run(
@@ -389,37 +596,112 @@ def run(
     }
 
     try:
-        data = (prepared["wave_vac"], prepared["flux"], prepared["error"],
-                prepared["fitted"], prepared["basis"])
-        common = dict(
-            redshift_grid=np.arange(linear["z_min"], linear["z_max"],
-                                    linear["z_step"]),
-            sigma_grid=np.arange(linear["sigma_min"],
-                                 linear["sigma_max"] + 0.5 * linear[
-                                     "sigma_step"], linear["sigma_step"]),
-            poly_order=linear["poly_order"],
-            poly_domain=prepared["poly_domain"],
-            poly_wave=prepared["poly_wave"],
-            transmission=prepared["transmission"],
-            n_poly_iter=linear["n_poly_iter"],
-            clip_sigma=linear["clip_sigma"], gas=prepared["gas"],
-            lsf=prepared["lsf"],
-            # The config declares the range; without this the simplex is the
-            # one part of the fit that never sees it.
-            sigma_bounds=(linear["sigma_min"], linear["sigma_max"]))
-        scan_cfg = linear["scan"]
+        data, common = prepared["data"], prepared["fit_kwargs"]
+        scan_kwargs = prepared["scan_kwargs"]
         scan = None
-        if scan_cfg is None:
+        if scan_kwargs is None:
             fit = fit_spectrum(*data, **common)
         else:
-            scan = scan_spectrum(
-                *data, z_step_coarse=scan_cfg["z_step_coarse"],
-                n_poly_iter_coarse=scan_cfg["n_poly_iter_coarse"],
-                sigma_coarse=scan_cfg["sigma_coarse"],
-                window_steps=scan_cfg["window_steps"],
-                minima_dv_kms=scan_cfg["minima_dv_kms"], **common)
+            scan = scan_spectrum(*data, **scan_kwargs, **common)
             fit = scan.fit
-        write_fit(run_dir, fit, prepared, scan)
+        # The same `lsf_sigma_kms` fit_at hands gas.design, or the support
+        # describes a different design matrix from the one that was fitted.
+        support = absence = measurements = coverage = None
+        absorption_measurements = None
+        if prepared["gas"] is not None:
+            n_pixels, retained = prepared["gas"].support(
+                prepared["wave_vac"], fit.redshift,
+                lsf_sigma_kms=(None if prepared["lsf"] is None
+                               else prepared["lsf"].data_sigma_kms),
+                fitted=fit.fitted)
+            support = {name: {"n_pixels": int(n), "retained": float(r)}
+                       for name, n, r in zip(prepared["gas"].names,
+                                             n_pixels, retained)}
+            # The presence check lives HERE and not on LinearFit because it
+            # needs `in_band`, which needs wavelengths the fit object does not
+            # carry; a LinearFit property can only reach the flux-only checks.
+            #
+            # Both sets are LINE names, translated out of the column names a
+            # ratio lock imposes. `in_band` comes from support and never from
+            # a zero flux -- 0.0 means both "absent" and "unobservable", and
+            # confusing them reports a violation for a line nothing could see.
+            # Reported beside the fluxes and never against them: an amplitude
+            # is significant or it is not, and separately it has a line's
+            # width or it does not. A fit can pass one and fail the other,
+            # and that combination -- real amplitude, wrong width -- is a
+            # stellar continuum the basis could not match, not a line.
+            #
+            # This runs BEFORE the presence check because that check needs a
+            # detection, and only these measurements carry one.
+            measurements = measure_gas(
+                fit, prepared["wave_vac"], prepared["flux"],
+                prepared["error"], prepared["gas"], prepared["transmission"],
+                lsf=prepared["lsf"],
+                channel_correlation=(0.0 if linear["gas"]["channel_correlation"]
+                                     is None
+                                     else linear["gas"]["channel_correlation"]))
+            column = prepared["gas"].column_of
+            floor = float(linear["gas"]["presence_min_significance"])
+            # Two sets, two bars, and the asymmetry is the guard. A claim
+            # takes the significance floor; an absence takes a hard zero.
+            # Building both from "amplitude > 0" makes this fire on noise:
+            # NNLS cannot return a negative amplitude, so every column it is
+            # given comes back positive.
+            present = [line for line, col in column.items()
+                       if (fit.gas_fluxes.get(col) or 0.0) > 0]
+            # Through columns_of, not column_of: a ratio-bounded member maps
+            # to ITSELF under column_of while the design holds only the cone's
+            # rays, so indexing a per-column product by it misses and the line
+            # drops silently out of the set.
+            #
+            # A line split across two rays takes the best single ray rather
+            # than the combination, which UNDER-states it. That is the safe
+            # direction here -- it can only withhold a claim, never invent one.
+            carried = prepared["gas"].columns_of
+
+            def _significance(line: str) -> float:
+                return max((((measurements.get(c) or {}).get("significance")
+                              or 0.0) for c in carried.get(line, ())),
+                           default=0.0)
+
+            detected = [line for line in column
+                        if _significance(line) >= floor]
+            in_band = [line for line, col in column.items()
+                       if support[col]["n_pixels"] > 0]
+            # An absence is evidence only where the data could have shown the
+            # line. `flux_matched_error` is the 1-sigma amplitude that could
+            # hide at each position, which is the right scale: it already
+            # carries the mask (masked channels leave the design) and any
+            # error inflation at that wavelength.
+            limits = {line: min(
+                          ((measurements.get(c) or {}).get("flux_matched_error")
+                           for c in carried.get(line, ())
+                           if (measurements.get(c) or {}).get(
+                               "flux_matched_error") is not None),
+                          default=None)
+                      for line in column}
+            # None means the line was not measurable here, and a presence
+            # bound needs a number: an unmeasurable line is dropped rather
+            # than entered as a zero, which would read as a real absence.
+            fluxes = {line: fit.gas_fluxes[col]
+                      for line, col in column.items()
+                      if fit.gas_fluxes.get(col) is not None}
+            absence = [{"kind": v.kind, "lines": list(v.lines),
+                        "observed": v.observed, "bound": v.bound,
+                        "detail": v.detail}
+                       for v in check_presence(detected, present, in_band,
+                                               fluxes=fluxes, limits=limits)]
+            coverage = presence_coverage(detected, present, in_band)
+        if prepared["absorption"] is not None:
+            # The absorption block's own correlation, not the gas block's:
+            # they are separate declarations and a caller may measure one
+            # family against a different channel correlation.
+            rho = linear["absorption"]["channel_correlation"]
+            absorption_measurements = measure_absorption(
+                fit, prepared["flux"], prepared["error"],
+                channel_correlation=0.0 if rho is None else rho)
+        write_fit(run_dir, fit, prepared, scan, support, absence,
+                  measurements, absorption_measurements)
         row["estimates"] = {
             "redshift": fit.redshift, "redshift_err": fit.redshift_error,
             "sigma_kms": fit.sigma_kms, "sigma_err": fit.sigma_error,
@@ -428,7 +710,35 @@ def run(
             "chi2_per_dof": fit.chi2 / fit.dof if fit.dof > 0 else None,
             "n_clipped": fit.n_clipped,
             "n_active": int((fit.stellar_amplitudes > 0).sum()),
+            "lsf_undersampled": undersampling_report(prepared, fit),
             "gas_fluxes": fit.gas_fluxes,
+            "absorption_depths": fit.absorption_depths,
+            # In the ROW as well as fit.json: the only other way to find a
+            # negative calibration is to open every product, and a consumer
+            # that has to do that will not.
+            "poly_min": fit.poly_min,
+            "poly_fraction_negative": fit.poly_fraction_negative,
+            # All THREE, because their difference is the diagnostic and the
+            # sum is the only one that answers "what offset did this spectrum
+            # carry". A consumer reading `amplitudes[-1]` gets `pedestal`,
+            # which equals `pedestal_total` only while `pedestal_estimate` is
+            # null -- and the error is invisible, because the pre-subtracted
+            # part is missing from the DATA too, so a reconstruction check
+            # balances either way.
+            "pedestal": fit.pedestal,
+            "pedestal_fixed": fit.pedestal_fixed,
+            "pedestal_total": fit.pedestal_total,
+            # n_pixels == 0 is "never observable here", NOT "measured zero";
+            # retained is the factor the flux beside it is inflated by.
+            "gas_support": support,
+            # REPORT-ONLY, and a violation names the CLAIMED line as the
+            # suspect, not the missing one: on a passive galaxy "Halpha
+            # absent" is the correct answer. Nothing here may reject a row
+            # until the significance floor has an empirical null behind it.
+            "presence_violations": absence,
+            # An empty list above means "every pair passed" and "no pair
+            # could be tested" identically. This says which.
+            "presence_coverage": coverage,
             "delta_chi2": fit.delta_chi2,
             "n_minima": len(fit.minima),
             # The blind statistic comes from the coarse pass when there was
@@ -445,7 +755,12 @@ def run(
     return row
 
 
-def write_fit(run_dir: str | Path, fit, prepared: dict, scan=None) -> None:
+def write_fit(run_dir: str | Path, fit: LinearFit, prepared: dict,
+              scan: SpectrumScan | None = None,
+              support: dict | None = None,
+              absence: list | None = None,
+              measurements: dict | None = None,
+              absorption_measurements: dict | None = None) -> None:
     """Write fit.json and model.npz into a staged run directory."""
     run_dir = Path(run_dir)
     (run_dir / "fit.json").write_text(json.dumps({
@@ -470,7 +785,44 @@ def write_fit(run_dir: str | Path, fit, prepared: dict, scan=None) -> None:
         "normalize_range": list(prepared["normalize_range"]),
         "transmission": prepared["linear"]["transmission"],
         "gas": prepared["linear"]["gas"],
+        # Where the LIBRARY is broader than the instrument the extra
+        # broadening is zero, so the model cannot produce a feature as narrow
+        # as the data holds. `sigma_kms` and `light_fractions` are then
+        # describing the library's width rather than the galaxy's, and a
+        # consumer has no other way to know it. `width_ratio` near 1 is the
+        # ordinary grid coarseness; several is a resolution cliff.
+        "lsf_undersampled": undersampling_report(prepared, fit),
         "gas_fluxes": fit.gas_fluxes,
+        # Fraction of the fitted continuum each interstellar column removes
+        # at line center. Not a flux: the column is unit-PEAK and scaled by
+        # the continuum, so 1.0 is a black core and a value above 1 says the
+        # continuum is wrong, not that the line is deep.
+        "absorption": prepared["linear"]["absorption"],
+        "absorption_depths": fit.absorption_depths,
+        # A negative polynomial is not itself wrong -- it absorbs continuum
+        # shape as well as calibration. It is reported for its effect on the
+        # GAS columns: a line contributes `poly * G * a` with G and a both
+        # non-negative, so where the polynomial is negative an emission
+        # column renders as absorption while `gas_fluxes` still reports the
+        # positive amplitude. REPORTED, never enforced.
+        "poly_min": fit.poly_min,
+        "poly_fraction_negative": fit.poly_fraction_negative,
+        # Line name -> the column carrying it. A ratio lock collapses
+        # [OIII]4959 and [OIII]5007 into one column named [OIII], so every
+        # key above is a COLUMN name and a consumer joining a resolved line
+        # list against them loses the locked members silently -- a missing
+        # row and a renamed key are indistinguishable at a join. The mapping
+        # is a property of this fit's configuration, so it belongs in this
+        # file rather than being re-derived from ratio_locked by each reader.
+        "gas_column_of": (None if prepared["gas"] is None
+                          else prepared["gas"].column_of),
+        "gas_support": support,
+        "gas_measurements": measurements,
+        # Beside absorption_depths as gas_measurements sits beside
+        # gas_fluxes: a depth is an amplitude, and whether that amplitude is
+        # distinguishable from zero is a separate question.
+        "absorption_measurements": absorption_measurements,
+        "presence_violations": absence,
         "lsf": prepared["linear"]["lsf"],
         "template_resolution": prepared["linear"]["template_resolution"],
         "scan": None if scan is None else {
@@ -479,7 +831,6 @@ def write_fit(run_dir: str | Path, fit, prepared: dict, scan=None) -> None:
             "delta_chi2": scan.delta_chi2,
             "minima": [asdict(m) for m in scan.minima]},
         "flux_unit": FLAM_UNIT,
-        "sigma_pinned": fit.sigma_pinned,
         # Reported, not enforced: an empty list means nothing was CHECKABLE,
         # not that the line set is sound.
         "physics_violations": [
@@ -488,7 +839,7 @@ def write_fit(run_dir: str | Path, fit, prepared: dict, scan=None) -> None:
             for v in fit.physics_violations],
         "velocity_floor_kms": fit.velocity_floor_kms,
         "n_gas_lines_in_band": sum(
-            1 for f in fit.gas_fluxes.values() if f > 0),
+            1 for f in fit.gas_fluxes.values() if f is not None and f > 0),
         "amplitudes": {name: float(a)
                        for name, a in zip(fit.names, fit.stellar_amplitudes)},
         "light_fractions": fit.light_fractions,

@@ -1,3 +1,5 @@
+"""The SED table contract: round trip, validation, and QA flags."""
+
 from __future__ import annotations
 
 import numpy as np

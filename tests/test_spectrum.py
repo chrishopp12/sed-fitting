@@ -1,3 +1,5 @@
+"""The spectrum file contract and the air/vacuum conversion."""
+
 from __future__ import annotations
 
 import json
@@ -14,7 +16,6 @@ from sedfit.core.fitconfig import (
 )
 from sedfit.core.provenance import canonical_json, run_id
 from sedfit.core.spectrum import (
-    SPECTRUM_COLUMNS,
     apply_spectrum_policy,
     read_spectrum,
     n_air,
@@ -24,10 +25,10 @@ from sedfit.core.spectrum import (
 
 N_CHANNELS = 40
 
-# bcg_template_fit.py's n_air, transcribed verbatim from the RM J0019 MUSE
-# workspace. The linear backend's air Chebyshev is bit-identical to that
-# reference only while the two relations agree, so the reference is the
-# fixture rather than a rounded table of expected values.
+# An independent transcription of the same Birch & Downs terms. The linear
+# backend's air Chebyshev coordinate is correct only while the two relations
+# agree to the last bit, so the relation is the fixture rather than a rounded
+# table of expected values.
 _REFERENCE_N_AIR_TERMS = (8.34254e-5, 2.406147e-2, 130.0, 1.5998e-4, 38.9)
 
 
@@ -49,7 +50,7 @@ def test_vac_to_air_offset() -> None:
     assert offset[0] == pytest.approx(1.328, abs=1e-3)
     assert offset[1] == pytest.approx(2.470, abs=1e-3)
     assert offset[3] == pytest.approx(2.565, abs=1e-3)
-    # the +82 km/s at 9155 A the MUSE work quotes as its rule of thumb
+    # +82 km/s at 9155 A, the rule-of-thumb landmark
     assert (offset[2] / lam[2] * 299792.458) == pytest.approx(82.26, abs=0.01)
     # strictly increasing with wavelength, and air is always the shorter
     assert (offset > 0).all() and (np.diff(offset) > 0).all()

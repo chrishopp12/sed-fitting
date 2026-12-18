@@ -1,3 +1,5 @@
+"""SPHEREx ingest: flag cuts, model-matched binning, the column contract."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,14 +10,18 @@ import pytest
 
 from sedfit.core.spherex import (
     DEFAULT_FLAGS_REJECT,
+    DEFAULT_KEPT_FLAGS,
     apply_quality_cuts,
     default_split_um,
+    flags_reject_mask,
     ingest,
+    kept_flags,
     load_visits,
 )
 
 FIXTURE = Path(__file__).parent / "data" / "spherex_visits.csv"
 Z = 0.106
+EVERY_FLAG_BUT_SOURCE = ((1 << 40) - 1) & ~(1 << 21)
 
 
 def test_default_split() -> None:
@@ -23,7 +29,8 @@ def test_default_split() -> None:
 
 
 def test_ingest_golden() -> None:
-    spectrum, counts = ingest(FIXTURE, split_um=default_split_um(Z))
+    spectrum, counts = ingest(FIXTURE, split_um=default_split_um(Z),
+                              flags_reject=EVERY_FLAG_BUT_SOURCE)
     assert counts == {"visits_total": 90, "visits_kept": 75, "channels": 41}
     assert list(spectrum["band"]) == [f"SPHEREx_{k:03d}" for k in range(41)]
     assert np.all(np.diff(spectrum["wave_um"].to_numpy()) > 0)
@@ -78,4 +85,19 @@ def test_cuts_removing_everything_error(tmp_path) -> None:
 
 
 def test_default_mask_value() -> None:
-    assert DEFAULT_FLAGS_REJECT == ((1 << 40) - 1) & ~(1 << 21)
+    """Every bit in 0-39 rejects except SOURCE (21) and OUTLIER (19)."""
+    assert DEFAULT_FLAGS_REJECT == EVERY_FLAG_BUT_SOURCE & ~(1 << 19)
+    assert DEFAULT_FLAGS_REJECT == flags_reject_mask(DEFAULT_KEPT_FLAGS)
+
+
+def test_default_keeps_visits_flagged_only_outlier() -> None:
+    """The fixture's two visits flagged only OUTLIER survive the default."""
+    _, counts = ingest(FIXTURE, split_um=default_split_um(Z))
+    assert counts["visits_kept"] == 77
+
+
+def test_flag_names_round_trip() -> None:
+    """A mask built from flag names lets exactly those flags through."""
+    mask = flags_reject_mask(["SOURCE", "HOT", "HOT"])
+    assert kept_flags(mask) == ("HOT", "SOURCE")
+    assert kept_flags(EVERY_FLAG_BUT_SOURCE) == ("SOURCE",)

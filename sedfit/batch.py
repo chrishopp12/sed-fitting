@@ -17,8 +17,8 @@ Data products:
   <log_dir>/*.log     per-job stdout
 
 Requirements:
-  - numpy, pandas (via sedfit.core); the backend stacks load inside
-    each worker
+  - numpy, pandas (via sedfit.core); matplotlib and the backend stacks
+    load inside each worker
 
 Notes:
   - Workers are spawned on every platform, so a worker's state is

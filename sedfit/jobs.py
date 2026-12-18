@@ -47,12 +47,17 @@ from sedfit.core.policy import apply_policy
 from sedfit.core.provenance import git_state, run_id as make_run_id, sha256_bytes
 from sedfit.core.runs import finalize_run, now_iso, stage_run
 from sedfit.core.spectrum import apply_spectrum_policy, read_spectrum
+from sedfit.core.spherex import default_split_um
 from sedfit.core.synth import SPHEREX_TOPHAT_SAMPLES
 from sedfit.core.table import validate_sed_table
 
 if TYPE_CHECKING:
+    from prospect.sources import CSPSpecBasis, FastStepBasis
+
+    from sedfit.core.policy import PolicyResult
     from sedfit.core.registry import Registry
     from sedfit.core.roster import Roster, Target
+    from sedfit.core.spectrum import Spectrum
 
 # ------------------------------------
 # Job context
@@ -79,6 +84,35 @@ def phot_path_for(target: Target, recipe_name: str, *,
     suffix = "_dered" if dered else ""
     return (target.dir / SED_TABLE_SUBDIR
             / f"{target.prefix}_sed_{recipe_name}{suffix}.csv")
+
+
+def _check_binning(sidecar: dict, resolved: dict, *, label: str) -> None:
+    """Refuse a fit that solves for redshift on SPHEREx channels binned at z_ref.
+
+    A null binning.split_um places the split at (1 + z_ref) times a rest
+    wavelength, so the channels carry the target's known redshift. Sidecars
+    written before split_from was recorded are judged by whether their
+    split equals that default.
+    """
+    binning = (sidecar.get("spherex") or {}).get("binning")
+    if not binning:
+        return
+    backend = resolved["backend"]
+    solves = ((backend == "eazy" and resolved["eazy"]["z_fixed"] is None)
+              or (backend == "prospector"
+                  and resolved["prospector"]["fit_redshift"]))
+    source = binning.get("split_from")
+    if source is None:
+        default = default_split_um(resolved["z_ref"])
+        source = ("z_ref" if abs(float(binning["split_um"]) - default) < 1e-9
+                  else "recipe")
+    if solves and source == "z_ref":
+        raise ValueError(
+            f"{label}: its SPHEREx channels were binned at the target's "
+            f"known redshift (the recipe's binning.split_um is null), and "
+            f"this fit solves for redshift; set binning.split_um in the "
+            f"recipe (0 averages every visit within one resolution "
+            f"element) and rebuild")
 
 
 def _check_sidecar(sidecar: dict, *, recipe_name: str, z_ref: float,
@@ -116,18 +150,15 @@ def _check_sidecar(sidecar: dict, *, recipe_name: str, z_ref: float,
 def _undispatchable(backend: str) -> NotImplementedError:
     """The error every backend branch here ends in.
 
-    These branches used to end in a bare `else:` that meant "prospector", so
-    a third backend was handed to the Prospector path and died on a bare
-    KeyError -- in run_job's case after stage_run had already created a run
-    directory. Naming the backend, and raising in plan_job before anything is
-    written, is the whole point.
+    It names the backend rather than falling through to a default one, and
+    `plan_job` raises it before anything is written to a run directory.
     """
     reads_photometry = USES_PHOTOMETRY.get(backend)
     why = ""
     if reads_photometry is False:
         why = (" It fits a spectrum with no photometry table, which this "
-               "module's identity and staging path does not yet describe; "
-               "call sedfit.backends.linear directly. See DESIGN.md 16.3.")
+               "module's identity and staging path does not describe; "
+               "call sedfit.backends.linear.runner directly.")
     return NotImplementedError(
         f"jobs.py cannot dispatch backend {backend!r}.{why}")
 
@@ -188,8 +219,9 @@ def _machinery(backend: str, fsps_libraries: list[str] | None = None, *,
 # Backend dispatch
 # ------------------------------------
 
-def _run_eazy(resolved, frame, policy, run_dir, registry, phot_sha256,
-              plots):
+def _run_eazy(resolved: dict, frame: pd.DataFrame, policy: PolicyResult,
+              run_dir: Path, registry: Registry, phot_sha256: str,
+              plots: bool) -> dict[str, float]:
     from sedfit.backends.eazy.fitting import run_official
     from sedfit.backends.eazy.quick import run_quick
     from sedfit.backends.eazy.results import summarize
@@ -216,7 +248,9 @@ def _run_eazy(resolved, frame, policy, run_dir, registry, phot_sha256,
     return estimates
 
 
-def _prepare_sps(resolved):
+def _prepare_sps(
+        resolved: dict
+    ) -> tuple[CSPSpecBasis | FastStepBasis, list[str]]:
     from sedfit.backends.prospector.model import (
         assert_stellar_library,
         build_sps,
@@ -228,8 +262,10 @@ def _prepare_sps(resolved):
     return sps, list(spectral_library(sps))
 
 
-def _run_prospector(resolved, frame, policy, run_dir, registry, sps,
-                    plots, spectrum=None):
+def _run_prospector(resolved: dict, frame: pd.DataFrame,
+                    policy: PolicyResult, run_dir: Path, registry: Registry,
+                    sps: CSPSpecBasis | FastStepBasis, plots: bool,
+                    spectrum: Spectrum | None = None) -> dict[str, float]:
     from sedfit.backends.prospector.fitting import run_sampler, save_results
     from sedfit.backends.prospector.model import attach_norm_masks, build_model
     from sedfit.backends.prospector.obs import build_obs
@@ -260,7 +296,7 @@ def _run_prospector(resolved, frame, policy, run_dir, registry, sps,
                      - output["sampling"][0]["logz"][-1])
     labels = model.theta_labels()
 
-    def percentiles(values):
+    def percentiles(values: np.ndarray) -> np.ndarray:
         order = np.argsort(values)
         cdf = np.cumsum(weights[order])
         cdf = cdf / cdf[-1]
@@ -351,6 +387,7 @@ def plan_job(
                               bands=[str(b) for b in frame["band"]],
                               registry=registry,
                               allow_registry_drift=allow_registry_drift)
+    _check_binning(sidecar, resolved, label=phot_path.name)
 
     policy = apply_policy(frame, registry=registry,
                           bands_include=resolved["bands_include"],

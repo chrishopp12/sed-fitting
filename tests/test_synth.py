@@ -1,3 +1,5 @@
+"""Synthetic photometry through top-hat and curve bandpasses."""
+
 from __future__ import annotations
 
 import numpy as np

@@ -116,7 +116,7 @@ class QuickTEF:
     """
 
     def __init__(self, curve_file: str | Path, pivot: np.ndarray,
-                 scale: float):
+                 scale: float) -> None:
         curve = np.loadtxt(curve_file)
         self.te_x = curve[:, 0].astype(float)
         self.te_y = curve[:, 1].astype(float)
@@ -226,7 +226,7 @@ def build_channels(frame: pd.DataFrame, registry: Registry) -> Channels:
                     pivot=np.asarray(pivots), blue_min=blue_min)
 
 
-def load_quick_templates(eazy_cfg: dict, run_dir) -> list[tuple]:
+def load_quick_templates(eazy_cfg: dict, run_dir: str | Path) -> list[tuple]:
     """The template set as (name, wave_rest_AA, fnu_rest) triples.
 
     Resolution goes through templates.prepare_templates_param (identical
@@ -326,6 +326,53 @@ def _fit_object_scan(cube: np.ndarray, tefgrid: np.ndarray, fnu: np.ndarray,
     return chi2, tef_lnp, coeffs
 
 
+def _clip_far_channels(
+        cube: np.ndarray,
+        tefgrid: np.ndarray,
+        fnu: np.ndarray,
+        efnu: np.ndarray,
+        ok_band: np.ndarray,
+        chi2: np.ndarray,
+        clip: dict,
+    ) -> np.ndarray:
+    """Channels far off the best fit, dropped round by round.
+
+    At the grid redshift of lowest chi2, a channel in use more than
+    clip["sigma"] standard deviations (template error included) from the
+    best template mix is dropped and the scan repeated, for at most
+    clip["rounds"] rounds. A round that would take the total past
+    clip["max_channels"] drops nothing and ends the search. No known
+    redshift enters.
+
+    Parameters
+    ----------
+    cube, tefgrid, fnu, efnu, ok_band : np.ndarray
+        As _fit_object_scan takes them.
+    chi2 : np.ndarray
+        (NZ,) the scan with every channel in ok_band.
+    clip : dict
+        The resolved clip_channels block: sigma, rounds, max_channels.
+
+    Returns
+    -------
+    clipped : np.ndarray
+        (NFILT,) bool, the dropped channels.
+    """
+    clipped = np.zeros_like(ok_band, dtype=bool)
+    for _ in range(clip["rounds"]):
+        best = int(np.argmin(chi2))
+        in_use = ok_band & ~clipped
+        var = efnu**2 + (tefgrid[best] * np.maximum(fnu, 0.0))**2
+        _, _, model = _nnls_fit(cube[best], fnu, var, in_use)
+        far = in_use & (np.abs(fnu - model) > clip["sigma"] * np.sqrt(var))
+        if not far.any() or clipped.sum() + far.sum() > clip["max_channels"]:
+            break
+        clipped |= far
+        chi2 = _fit_object_scan(cube, tefgrid, fnu, efnu,
+                                ok_band & ~clipped)[0]
+    return clipped
+
+
 def _fit_singles_scan(cube: np.ndarray, tefgrid: np.ndarray, fnu: np.ndarray,
                       efnu: np.ndarray, ok_band: np.ndarray
                       ) -> tuple[np.ndarray, np.ndarray]:
@@ -355,7 +402,9 @@ def _fit_singles_scan(cube: np.ndarray, tefgrid: np.ndarray, fnu: np.ndarray,
     return chi2.T, ampl.T
 
 
-def _lnp_from_scan(chi2_fit, tef_lnp, zgrid, lc_reddest, *, use_tef_lnp):
+def _lnp_from_scan(chi2_fit: np.ndarray, tef_lnp: np.ndarray,
+                   zgrid: np.ndarray, lc_reddest: np.ndarray, *,
+                   use_tef_lnp: bool) -> np.ndarray:
     """ln P(z) per object, mirroring compute_lnp (no priors)."""
     loglike = -chi2_fit / 2.0
     if use_tef_lnp:
@@ -519,6 +568,20 @@ def run_quick(
         cube, tefgrid, fnu[0], efnu[0], ok_data[0],
         want_coeffs=want_coeffs)
 
+    # Channels far off the best fit leave the fit, which is scanned again.
+    clipped = None
+    if eazy_cfg["clip_channels"] is not None:
+        clipped = _clip_far_channels(
+            cube, tefgrid, fnu[0], efnu[0], ok_data[0], chi2_fit[0],
+            eazy_cfg["clip_channels"])[None, :]
+        if clipped.any():
+            ok_data = ok_data & ~clipped
+            nusefilt = ok_data.sum(axis=1)
+            lc_reddest = (ok_data * channels.pivot[None, :]).max(axis=1)
+            chi2_fit[0], tef_lnp[0], coeffs_z = _fit_object_scan(
+                cube, tefgrid, fnu[0], efnu[0], ok_data[0],
+                want_coeffs=want_coeffs)
+
     lnp = _lnp_from_scan(chi2_fit, tef_lnp, zgrid, lc_reddest,
                          use_tef_lnp=bool(eazy_cfg["tef_lnp"]))
     z_ml = _zml_parabola(zgrid, lnp)
@@ -532,7 +595,7 @@ def run_quick(
     tempflux = np.array([np.interp(wave0, wave, flux)
                          for _, wave, flux in templates])
 
-    def evaluate_at(z: float):
+    def evaluate_at(z: float) -> tuple[float, np.ndarray, np.ndarray, dict]:
         var = efnu[0]**2 + (tef(z) * np.maximum(fnu[0], 0.0))**2
         chi2, coeffs, fmodel = _nnls_fit(
             design_matrix(z, templates, channels), fnu[0], var, ok_data[0])
@@ -573,6 +636,7 @@ def run_quick(
         seds=seds,
         phot_sha256=phot_sha256,
         photz=None,
+        clipped=clipped,
     )
 
     if eazy_cfg["mode"] == "single":

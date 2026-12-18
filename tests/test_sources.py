@@ -1,3 +1,5 @@
+"""Source prefixes and the per-instrument table reader."""
+
 from __future__ import annotations
 
 import numpy as np

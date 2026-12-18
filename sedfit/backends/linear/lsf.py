@@ -17,9 +17,6 @@ rest-frame broadening instead, for free.
 
 Requirements:
     numpy, scipy
-
-Notes:
-    Rationale in DESIGN.md section 17.2.
 """
 from __future__ import annotations
 
@@ -228,6 +225,36 @@ class LineSpread:
         if np.ptp(kernel) <= _FLAT_RTOL * max(float(kernel.max()), 1.0):
             return float(kernel[0]), None
         return None, kernel * self.wave / C_KMS
+
+    def undersampling(self, redshift: float) -> dict:
+        """How much of the fit the library is too broad to describe.
+
+        `plan` sets the extra broadening to ZERO wherever the library is
+        already wider than the instrument, so those channels are fitted with
+        a model that cannot produce a feature as narrow as the data holds.
+        Nothing else records that, and the quantities it invalidates --
+        dispersion and light fractions -- are reported as though it had not
+        happened.
+
+        Returns
+        -------
+        report : dict
+            `fraction` of fitted channels affected, the `width_ratio` of
+            library to instrument over them (median), and the observed
+            wavelength range they span. Zero fraction gives a null ratio.
+        """
+        library = self.library_sigma_kms(float(redshift))
+        short = (library > self.data_sigma_kms) & self.fitted
+        n = int(self.fitted.sum())
+        if not short.any() or n == 0:
+            return {"fraction": 0.0, "width_ratio": None, "range_A": None}
+        return {
+            "fraction": float(short.sum() / n),
+            "width_ratio": float(np.median(library[short]
+                                           / self.data_sigma_kms[short])),
+            "range_A": [float(self.wave[short].min()),
+                        float(self.wave[short].max())],
+        }
 
     def smear(self, rows: np.ndarray, sigma_A: np.ndarray, *,
               variance: bool = False) -> np.ndarray:

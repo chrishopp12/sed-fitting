@@ -1,3 +1,5 @@
+"""Roster loading: schema, redshift references, and declared sources."""
+
 from __future__ import annotations
 
 import json

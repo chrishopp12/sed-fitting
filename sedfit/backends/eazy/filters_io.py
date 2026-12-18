@@ -10,7 +10,7 @@ catalog columns to filter numbers. FILTER.RES is regenerated per run and
 read only by that run's eazy instance.
 
 Requirements:
-  - numpy; eazy (lazy import)
+  - numpy, pandas; eazy (lazy import)
 """
 
 from __future__ import annotations

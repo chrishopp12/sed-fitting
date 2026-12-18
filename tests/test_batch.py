@@ -1,3 +1,5 @@
+"""The batch verb: worker pool, resume, failure isolation, reporting."""
+
 from __future__ import annotations
 
 import csv
@@ -143,10 +145,9 @@ def test_stop_after_failures_abandons_the_batch(tmp_path) -> None:
 
 
 def test_a_dereddening_build_writes_the_table_the_fit_then_reads(tmp_path) -> None:
-    # The build and the fit disagreed silently: the build wrote the
-    # as-measured table while plan_job went looking for the _dered one,
-    # so a stale _dered table on disk would have been fitted and reported
-    # as a fresh build. An explicit mw_ebv keeps this off the network.
+    # The build writes the table under the name plan_job then reads, so a
+    # stale _dered table on disk can never be fitted and reported as a fresh
+    # build. An explicit mw_ebv keeps this off the network.
     roster_path, config_path, roster = _setup(tmp_path)
     summary = run_batch(roster_path, config_path, recipes=[BOTH],
                         build=True, dered=True, mw_ebv=0.05, workers=1,

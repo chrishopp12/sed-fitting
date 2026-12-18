@@ -82,7 +82,7 @@ class Registry:
         [default: the packaged sedfit/data/registry.json]
     """
 
-    def __init__(self, path: str | Path = DEFAULT_REGISTRY):
+    def __init__(self, path: str | Path = DEFAULT_REGISTRY) -> None:
         self.path = Path(path)
         raw = json.loads(self.path.read_text(encoding="utf-8"))
         _require_exact_keys("registry", raw, TOP_KEYS, TOP_KEYS)

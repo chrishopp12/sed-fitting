@@ -45,10 +45,7 @@ REQUIRED_WAVE_FRAME = "vacuum"
 REQUIRED_FLUX_UNIT = "uJy"
 
 # Standard-air dispersion relation: Edlen (1966) as revised by Birch & Downs
-# (1994, Metrologia 31, 315), the IAU standard. These are the same five
-# constants musetools.cube and the RM J0019 reference fit both carry, verified
-# equal to 0.0 across 4750-9350 A; the linear backend's air Chebyshev only
-# stays bit-identical to the reference while they agree.
+# (1994, Metrologia 31, 315), the IAU standard.
 _N_AIR_TERMS = (8.34254e-5, 2.406147e-2, 130.0, 1.5998e-4, 38.9)
 
 
@@ -90,11 +87,11 @@ def n_air(wave_vac: np.ndarray | float) -> np.ndarray:
 def vac_to_air(wave_vac: np.ndarray | float) -> np.ndarray:
     """Air wavelengths [Angstrom] for vacuum ones. Exact, not iterative.
 
-    This module requires spectra in vacuum (REQUIRED_WAVE_FRAME), so nothing
-    here reads air data. The conversion exists because the linear backend's
-    multiplicative polynomial may be built on an air coordinate while its
-    design matrix stays in vacuum -- a free choice of smooth coordinate, but
-    not a neutral one: the offset runs 1.3 A at 4750 A to 2.6 A at 9350 A.
+    This module requires spectra in vacuum (REQUIRED_WAVE_FRAME). The
+    conversion serves the linear backend's multiplicative polynomial, which
+    may be built on an air coordinate while its design matrix stays in
+    vacuum -- a free choice of smooth coordinate, but not a neutral one: the
+    two frames differ by a couple of Angstroms across the optical.
     """
     return np.asarray(wave_vac, float) / n_air(wave_vac)
 

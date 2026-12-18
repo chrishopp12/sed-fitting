@@ -2,7 +2,7 @@
 
 Not a jobs.py path. jobs.py is photometry-first at five gates and its run_id
 takes the photometry and bandpass hashes; a linear fit has neither, so it
-writes its own run directory. DESIGN.md section 16.3.
+writes its own run directory.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from sedfit.backends.linear import runner
+from sedfit.backends.linear.fitting import fit_spectrum
 from sedfit.core import fitconfig
 from sedfit.core.fitconfig import (
     hash_projection,
@@ -219,8 +220,9 @@ def _write_transmission(path, *, wave, factor) -> Path:
 def test_transmission_multiplies_the_model(workspace, tmp_path) -> None:
     """T is a term of the advertised model, so a config must be able to set it.
 
-    `fitting.py` advertises Cheb * T * sum_k a_k B_k. Before 2026-08-25 T was
-    the one term no config could reach, and it silently defaulted to ones.
+    `fitting.py` advertises Cheb * T * sum_k a_k B_k. A term no config can
+    reach defaults silently to ones, which is a different model from the one
+    the equation names.
     """
     _, templates, spectrum_file = workspace
     spectrum = read_spectrum(spectrum_file)
@@ -251,8 +253,8 @@ def test_transmission_reaches_the_fitted_model(workspace, tmp_path) -> None:
     """Not just the plan dict -- `run` must hand T to fit_spectrum.
 
     A spectrum carrying a 25% telluric trough the model cannot represent
-    absorbs it into the residuals. Measured 2026-08-25: chi2/dof 0.00 with T
-    against 205 without, redshift off by 0.9 km/s, light fractions off by 9%.
+    absorbs it into the residuals: chi2/dof rises by orders of magnitude, and
+    the redshift and light fractions move with it.
     """
     _, templates, _ = workspace
     from sedfit.backends.linear import TemplateBasis
@@ -488,6 +490,179 @@ RESOLUTION = {"file": "ssp_c3k_a", "unit": "sigma_kms", "wave_frame": "vacuum"}
 LSF = {"constant": 3000.0, "unit": "R", "on_undersampled": "ignore"}
 
 
+def test_the_dispersion_grid_never_leaves_the_declared_range() -> None:
+    """A range the step does not divide is the case every other config misses.
+
+    `np.arange(lo, hi + step/2, step)` pads by half a step so that `arange`,
+    which is exclusive, still includes `hi` when `hi` lies on the grid. When it
+    does not, the pad admits a point a whole step PAST `hi`. Every config in
+    this suite and in LINEAR_DEFAULTS uses a dividing range -- 150/400/50 and
+    50/400/50 both land on 400 -- so only a deliberately non-dividing one
+    reaches the clip.
+    """
+    # dividing: the bound is sampled, nothing is clipped
+    for lo, hi, step in ((150.0, 400.0, 50.0), (50.0, 400.0, 50.0),
+                         (30.0, 400.0, 10.0)):
+        grid = runner.dispersion_grid(lo, hi, step)
+        assert grid[-1] == pytest.approx(hi)
+        assert grid[0] == pytest.approx(lo)
+
+    # NOT dividing: 14.8 steps. The raw arange would end at 405.
+    with pytest.warns(RuntimeWarning, match="not on the dispersion grid"):
+        grid = runner.dispersion_grid(30.0, 400.0, 25.0)
+    assert grid.max() <= 400.0
+    assert grid[-1] == pytest.approx(380.0)
+    assert np.arange(30.0, 400.0 + 0.5 * 25.0, 25.0)[-1] == pytest.approx(405.0)
+
+    # The coarse scan's single dispersion is median(sigma_grid), so a stray
+    # point past sigma_max moves the one seed the whole coarse scan runs at.
+    assert np.median(grid) == pytest.approx(205.0)
+
+
+def test_a_non_dividing_config_keeps_its_grid_in_bounds(workspace) -> None:
+    """The clip reaches `plan`, not just the helper."""
+    _, templates, spectrum_file = workspace
+    resolved = _config(templates, spectrum_file, sigma_min=30.0,
+                       sigma_max=400.0, sigma_step=25.0)
+    with pytest.warns(RuntimeWarning, match="not on the dispersion grid"):
+        prepared = runner.plan(resolved, read_spectrum(spectrum_file))
+    grid = prepared["fit_kwargs"]["sigma_grid"]
+    assert grid.max() <= resolved["linear"]["sigma_max"]
+    # the polish bound is unchanged: sigma_max stays reachable, just unsampled
+    assert prepared["fit_kwargs"]["sigma_bounds"] == (30.0, 400.0)
+
+
+def test_plan_hands_back_the_call_run_makes(workspace) -> None:
+    """Every config field in run_id reaches the fit, because there is one copy.
+
+    A caller that assembles the engine's arguments itself can omit one --
+    `clip_sigma` and `n_poly_iter` look optional and are not -- and `run_id`
+    would still hash the value the config declared. This pins that the
+    resolved call comes from `plan`, so the identity cannot promise a
+    parameter the fit never saw.
+    """
+    _, templates, spectrum_file = workspace
+    resolved = _config(templates, spectrum_file, poly_order=6,
+                       clip_sigma=2.5, n_poly_iter=2)
+    prepared = runner.plan(resolved, read_spectrum(spectrum_file))
+
+    assert prepared["fit_kwargs"]["clip_sigma"] == 2.5
+    assert prepared["fit_kwargs"]["n_poly_iter"] == 2
+    assert prepared["fit_kwargs"]["poly_order"] == 6
+    assert prepared["fit_kwargs"]["sigma_bounds"] == (150.0, 400.0)
+    assert prepared["scan_kwargs"] is None      # no scan block in this config
+
+    # The documented call runs, and lands on the truth.
+    direct = fit_spectrum(*prepared["data"], **prepared["fit_kwargs"])
+    assert direct.redshift == pytest.approx(TRUTH_Z, abs=2e-3)
+
+
+def test_a_scan_block_reaches_the_scan_through_plan(workspace) -> None:
+    """The scan block resolves in `plan` too, not only inside `run`."""
+    _, templates, spectrum_file = workspace
+    resolved = _config(templates, spectrum_file,
+                       scan={"z_step_coarse": 2.0e-3, "n_poly_iter_coarse": 1,
+                             "sigma_coarse": 200.0, "window_steps": 4,
+                             "minima_dv_kms": 800.0})
+    prepared = runner.plan(resolved, read_spectrum(spectrum_file))
+    assert prepared["scan_kwargs"] == {
+        "z_step_coarse": 2.0e-3, "n_poly_iter_coarse": 1,
+        "sigma_coarse": 200.0, "window_steps": 4, "minima_dv_kms": 800.0,
+        "rescore_max": 10,
+        # False unless max_stellar_age asks for it: the coarse pass must offer
+        # the same model at every trial redshift.
+        "age_limit_in_scan": False}
+    # `absorption` rides in fit_kwargs, not here: scan_spectrum names it and
+    # hands it down, so carrying it in both dicts collides at the call.
+    assert "absorption" not in prepared["scan_kwargs"]
+    assert prepared["fit_kwargs"]["absorption"] is None
+
+
+def test_a_gas_run_records_what_each_column_rests_on(workspace, tmp_path) -> None:
+    """`gas_support` reaches fit.json and the manifest row beside the fluxes.
+
+    A flux without its support is unreadable: 0.0 could be a measured absence
+    or a line that was never on the detector, and a large amplitude could be a
+    bright line or a column with two pixels of a Gaussian tail.
+    """
+    _, templates, spectrum_file = workspace
+    resolved = _config(templates, spectrum_file,
+                       gas={"lines": "optical", "sigma_kms": 120.0})
+    row = runner.run(resolved, read_spectrum(spectrum_file),
+                     tmp_path / "supportruns")
+    support = row["estimates"]["gas_support"]
+    assert support is not None
+    assert set(support) == set(row["estimates"]["gas_fluxes"])
+    for entry in support.values():
+        assert entry["n_pixels"] >= 0 and 0.0 <= entry["retained"] <= 1.0 + 1e-9
+    # a line in band retains essentially all of its flux
+    assert max(e["retained"] for e in support.values()) > 0.9
+    fit_json = json.loads((Path(row["path"]) / "fit.json").read_text())
+    assert fit_json["gas_support"] == support
+
+
+def test_the_presence_check_reaches_the_run(workspace, tmp_path) -> None:
+    """It is wired in the runner, not on LinearFit, and reports rather than gates.
+
+    `LinearFit` carries no wavelengths, so it cannot compute `in_band` and
+    therefore cannot host this check.
+    """
+    _, templates, spectrum_file = workspace
+    resolved = _config(templates, spectrum_file,
+                       gas={"lines": "optical", "sigma_kms": 120.0})
+    row = runner.run(resolved, read_spectrum(spectrum_file),
+                     tmp_path / "presenceruns")
+    assert row["status"] == "ok"                     # reports, never rejects
+    absence = row["estimates"]["presence_violations"]
+    assert isinstance(absence, list)
+    for v in absence:
+        assert v["kind"] == "absence" and len(v["lines"]) == 2
+    fit_json = json.loads((Path(row["path"]) / "fit.json").read_text())
+    assert fit_json["presence_violations"] == absence
+
+
+def test_absorption_measurements_reach_the_run(workspace, tmp_path) -> None:
+    """A depth is an amplitude, not evidence, so the run reports both.
+
+    `absorption_depths` carries the fitted amplitude alone: a column with no
+    support in band and a column fitted to noise both report a number. The
+    measurement beside it says whether that depth is distinguishable from
+    zero, which is what `gas_measurements` does for the emission columns.
+    """
+    _, templates, spectrum_file = workspace
+    resolved = _config(templates, spectrum_file,
+                       absorption={"lines": "optical", "sigma_kms": 150.0})
+    row = runner.run(resolved, read_spectrum(spectrum_file),
+                     tmp_path / "absruns")
+    assert row["status"] == "ok"
+
+    fit_json = json.loads((Path(row["path"]) / "fit.json").read_text())
+    measured = fit_json["absorption_measurements"]
+    assert measured is not None
+    assert set(measured) == set(fit_json["absorption_depths"])
+
+    # One schema whatever the column's support, so a consumer enumerating
+    # keys does not trip on the branch that found no pixels.
+    expected = {"depth", "significance", "flux_matched", "n_pixels",
+                "channel_inflation", "template_depth"}
+    for name, entry in measured.items():
+        assert set(entry) == expected, name
+        assert entry["depth"] == pytest.approx(
+            fit_json["absorption_depths"][name])
+        assert entry["n_pixels"] >= 0
+
+
+def test_no_absorption_block_leaves_the_measurements_null(workspace,
+                                                          tmp_path) -> None:
+    """Null rather than an empty dict: nothing was measured, not nothing found."""
+    _, templates, spectrum_file = workspace
+    row = runner.run(_config(templates, spectrum_file),
+                     read_spectrum(spectrum_file), tmp_path / "noabsruns")
+    fit_json = json.loads((Path(row["path"]) / "fit.json").read_text())
+    assert fit_json["absorption_measurements"] is None
+    assert fit_json["absorption_depths"] == {}
+
+
 def test_a_scan_block_runs_the_two_stage_scan(workspace, tmp_path) -> None:
     _, templates, spectrum_file = workspace
     spectrum = read_spectrum(spectrum_file)
@@ -564,3 +739,95 @@ def test_the_declared_dispersion_range_reaches_the_polish(workspace,
     wide = runner.run(_config(templates, spectrum_file), spectrum,
                       tmp_path / "wideruns")
     assert wide["estimates"]["sigma_pinned"] is False
+
+
+def test_the_pedestal_reaches_the_engine_from_a_config(workspace) -> None:
+    """Every `fit_spectrum` parameter has a config counterpart, this one
+    included.
+
+    A caller assembling one by hand writes the second copy of the arguments
+    `plan` already resolves, which is how `run_id` comes to promise a
+    parameter the fit never saw.
+    """
+    _, templates, spectrum_file = workspace
+    off = _config(templates, spectrum_file)
+    on = _config(templates, spectrum_file, pedestal=True)
+    assert off["linear"]["pedestal"] is False
+    assert on["linear"]["pedestal"] is True
+
+    spectrum = read_spectrum(str(spectrum_file))
+    assert runner.plan(off, spectrum)["fit_kwargs"]["pedestal"] is False
+    assert runner.plan(on, spectrum)["fit_kwargs"]["pedestal"] is True
+
+
+def test_the_pedestal_changes_the_run_identity(workspace) -> None:
+    """A fit carrying an offset column is a different fit, and says so.
+
+    `pedestal` is in the hash rather than in EXECUTION_ONLY because it moves
+    fitted values. Two runs that used different models must not be able to
+    share an id.
+    """
+    _, templates, spectrum_file = workspace
+    spectrum = read_spectrum(str(spectrum_file))
+    off = runner.plan(_config(templates, spectrum_file), spectrum)
+    on = runner.plan(_config(templates, spectrum_file, pedestal=True),
+                     spectrum)
+    assert off["run_id"] != on["run_id"]
+
+
+def test_a_pedestal_that_is_not_a_boolean_is_refused(workspace) -> None:
+    _, templates, spectrum_file = workspace
+    with pytest.raises(ValueError, match="pedestal must be true or false"):
+        _config(templates, spectrum_file, pedestal="yes")
+    with pytest.raises(ValueError, match="pedestal must be true or false"):
+        _config(templates, spectrum_file, pedestal=1)
+
+
+def test_the_pedestal_estimate_reaches_the_engine_as_a_value(workspace) -> None:
+    """The config declares a PERCENTILE; the plan resolves it to a NUMBER.
+
+    Computed in the plan rather than inside the engine so that what was
+    actually subtracted is a property of the resolved call -- visible, and
+    hashed like everything else the fit saw.
+    """
+    _, templates, spectrum_file = workspace
+    spectrum = read_spectrum(str(spectrum_file))
+    off = runner.plan(_config(templates, spectrum_file), spectrum)
+    assert off["fit_kwargs"]["pedestal_fixed"] is None
+
+    on = runner.plan(_config(templates, spectrum_file, pedestal_estimate=2.0),
+                     spectrum)
+    value = on["fit_kwargs"]["pedestal_fixed"]
+    assert value is not None
+    flux, fitted = on["flux"], on["fitted"]
+    assert value == pytest.approx(float(np.percentile(flux[fitted], 2.0)))
+    # a low percentile of a positive spectrum is positive and small
+    assert value < np.median(flux[fitted])
+
+
+def test_the_pedestal_estimate_is_validated_as_a_percentile(workspace) -> None:
+    _, templates, spectrum_file = workspace
+    for bad in (50.0, 80.0, -1.0):
+        with pytest.raises(ValueError, match="pedestal_estimate"):
+            _config(templates, spectrum_file, pedestal_estimate=bad)
+
+
+def test_the_grid_iteration_count_is_validated(workspace) -> None:
+    _, templates, spectrum_file = workspace
+    assert _config(templates, spectrum_file)["linear"]["n_poly_iter_grid"] is None
+    assert _config(templates, spectrum_file, n_poly_iter_grid=2
+                   )["linear"]["n_poly_iter_grid"] == 2
+    for bad in (0, -1, 2.5, True):
+        with pytest.raises(ValueError, match="n_poly_iter_grid"):
+            _config(templates, spectrum_file, n_poly_iter_grid=bad)
+
+
+def test_both_new_keys_change_the_run_identity(workspace) -> None:
+    """Each changes the answer, so neither may share an id with its absence."""
+    _, templates, spectrum_file = workspace
+    spectrum = read_spectrum(str(spectrum_file))
+    base = runner.plan(_config(templates, spectrum_file), spectrum)["run_id"]
+    for key, value in (("pedestal_estimate", 2.0), ("n_poly_iter_grid", 2)):
+        other = runner.plan(_config(templates, spectrum_file, **{key: value}),
+                            spectrum)["run_id"]
+        assert other != base, key

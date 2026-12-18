@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from sedfit.core.registry import Registry
 
 
-def _plots_dir(result: FitResult, save_dir) -> Path:
+def _plots_dir(result: FitResult, save_dir: str | Path | None) -> Path:
     if save_dir is not None:
         return Path(save_dir)
     run_dir = Path(result.run_dir)
@@ -72,7 +72,7 @@ def sed_plot_data(result: FitResult, *, registry: Registry, iobj: int = 0,
 
 def plot_sed(result: FitResult, *, registry: Registry, iobj: int = 0,
              fixed: bool = False, z_ref: float | None = None,
-             save_dir=None) -> Path | None:
+             save_dir: str | Path | None = None) -> Path | None:
     """Render the unified SED figure for one object."""
     data = sed_plot_data(result, registry=registry, iobj=iobj, fixed=fixed,
                          z_ref=z_ref)
@@ -84,7 +84,8 @@ def plot_sed(result: FitResult, *, registry: Registry, iobj: int = 0,
 
 
 def plot_zscan(result: FitResult, iobj: int = 0, *,
-               z_ref: float | None = None, save_dir=None,
+               z_ref: float | None = None,
+               save_dir: str | Path | None = None,
                n_singles: int = 8) -> Path:
     """Delta-chi2 and P(z) panels for one object.
 

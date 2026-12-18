@@ -8,9 +8,11 @@ Reads the IRSA Spectrophotometry Tool per-exposure table (one row per
 visit x LVF channel), applies quality cuts, and bins repeat visits into
 a per-channel spectrum.
 
-Binning is model-matched: blue of the C3K -> BaSeL handoff only
-near-duplicate visits merge (the blue side stays dense); red of it,
-visits adaptive-bin to about one local resolution element. Each channel
+Blue of the binning split only near-duplicate visits merge (the blue
+side stays dense); red of it, visits bin to about one local resolution
+element, and a split of 0 bins every visit that way. The default split,
+(1 + z_ref) x 2.40 um, sits where FSPS's C3K spectra drop from a
+resolving power of 500 to 50, for fits at a known redshift. Each channel
 reports both the inverse-variance statistical error (bins down with N)
 and the visit-to-visit scatter (does not bin down); fit policy chooses
 between them.
@@ -24,7 +26,10 @@ Notes:
     local_bkg_flg) is a hard error.
   - Default flag policy rejects any visit with any flag bit set other
     than SOURCE (bit 21, set on every forced-photometry row by
-    construction). Pass flags_reject=0 to keep every visit.
+    construction) and OUTLIER (bit 19, a pixel more than 2 sigma above
+    its surroundings, which a faint galaxy's own light sets).
+    flags_reject_mask builds the mask from the names of the flags to
+    keep. Pass flags_reject=0 to keep every visit.
   - A single-visit bin has no scatter to measure and reports its
     statistical error as its scatter.
   - bandwidth_um is the larger of the channel width and the bin's
@@ -34,23 +39,27 @@ Notes:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 # ------------------------------------
 # Constants
 # ------------------------------------
 
-# FSPS C3K high-resolution spectra end at this rest wavelength; BaSeL
-# (coarse) fills beyond it. The observed-frame binning split rides at
-# (1 + z) times this.
-C3K_BASEL_HANDOFF_UM = 2.40
+# FSPS's C3K spectra drop from a resolving power of 500 to 50 at this rest
+# wavelength (FSPS v3.2, SPECTRA/C3K/readme.md); default_split_um places
+# the binning split at (1 + z) times this.
+C3K_RESOLUTION_DROP_UM = 2.40
 
 # SPHEREx flag bits: 0-21 are the Level-2 image-pixel flags (Explanatory
 # Supplement v1.0, Table 9, sampled at the source); 32 is the
-# forced-photometry catalog bad-pixel roll-up. Reference table -- only
-# SOURCE is consumed below.
+# forced-photometry catalog bad-pixel roll-up. DEFAULT_KEPT_FLAGS names the
+# flags a visit may carry and still be kept by default.
 FLAG_BITS = {
     "TRANSIENT": 0,
     "OVERFLOW": 1,
@@ -69,9 +78,12 @@ FLAG_BITS = {
     "CONTAINS_BAD_PIXEL": 32,
 }
 SOURCE_FLAG = 1 << FLAG_BITS["SOURCE"]
-# Reject a visit if any of bits 0-39 other than SOURCE is set: the
-# documented bits plus any undocumented bit in that range.
-DEFAULT_FLAGS_REJECT = ((1 << 40) - 1) & ~SOURCE_FLAG
+# Bits 0-39: the documented bits plus any undocumented bit in that range.
+FLAG_RANGE = (1 << 40) - 1
+DEFAULT_KEPT_FLAGS = ("SOURCE", "OUTLIER")
+# Reject a visit if any bit in FLAG_RANGE other than the kept flags is set.
+DEFAULT_FLAGS_REJECT = FLAG_RANGE & ~sum(1 << FLAG_BITS[name]
+                                         for name in DEFAULT_KEPT_FLAGS)
 
 REQUIRED_COLUMNS = ("lambda", "lambda_width", "flux", "flux_err", "flags")
 
@@ -79,6 +91,20 @@ REQUIRED_COLUMNS = ("lambda", "lambda_width", "flux", "flux_err", "flags")
 # ------------------------------------
 # Loading and quality cuts
 # ------------------------------------
+
+def flags_reject_mask(kept: Iterable[str]) -> int:
+    """The reject bitmask that keeps visits flagged only with the named flags.
+
+    Every other bit in FLAG_RANGE, documented or not, rejects a visit.
+    """
+    return FLAG_RANGE & ~sum(1 << FLAG_BITS[name] for name in set(kept))
+
+
+def kept_flags(flags_reject: int) -> tuple[str, ...]:
+    """The documented flags a reject bitmask lets through, by name."""
+    return tuple(name for name, bit in FLAG_BITS.items()
+                 if not flags_reject & (1 << bit))
+
 
 def load_visits(path: str | Path) -> pd.DataFrame:
     """Read a raw IRSA per-exposure table, enforcing the column contract."""
@@ -107,7 +133,8 @@ def apply_quality_cuts(
         Drop rows with fit_ql above this. [default: no cut]
     flags_reject : int
         Bitmask; drop rows where flags & flags_reject is non-zero.
-        [default: DEFAULT_FLAGS_REJECT -- every bit except SOURCE]
+        [default: DEFAULT_FLAGS_REJECT -- every bit except SOURCE and
+        OUTLIER]
     drop_local_bkg : bool
         Drop rows with local_bkg_flg set. local_bkg_flg marks the
         background method, not data quality, so it is independent of
@@ -138,8 +165,12 @@ def apply_quality_cuts(
 # ------------------------------------
 
 def default_split_um(z_ref: float) -> float:
-    """Observed-frame binning split: (1 + z_ref) x the C3K/BaSeL handoff."""
-    return (1.0 + float(z_ref)) * C3K_BASEL_HANDOFF_UM
+    """Observed-frame binning split at (1 + z_ref) x C3K_RESOLUTION_DROP_UM.
+
+    It carries the target's redshift, so a fit that solves for redshift
+    refuses a table binned with it.
+    """
+    return (1.0 + float(z_ref)) * C3K_RESOLUTION_DROP_UM
 
 
 def _combine(
@@ -182,8 +213,8 @@ def bin_spectrum(
     Parameters
     ----------
     split_um : float
-        Observed-frame blue/red boundary (default_split_um for the
-        rest-frame handoff at a target redshift).
+        Observed-frame blue/red boundary [micron]; 0 bins every visit to
+        about one resolution element.
     blue_merge_dlam_um : float
         Blue of the split, merge only visits spanning at most this
         range. [default: 0.001]

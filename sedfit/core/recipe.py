@@ -17,15 +17,18 @@ Requirements:
 Notes:
   - The spherex block is tri-state: absent (the build hard-errors when
     the target declares a SPHEREx table), null (deliberate exclusion),
-    or a block with cuts and binning. Defaults materialize the
-    production flag filter (every bit except SOURCE).
+    or a block with cuts and binning. By default a visit is kept when
+    its only flags are SOURCE and OUTLIER; cuts.flags names flags to
+    keep or drop over that default, and cuts.flags_reject gives the
+    reject bitmask itself.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sedfit.core.spherex import DEFAULT_FLAGS_REJECT
+from sedfit.core.spherex import (DEFAULT_FLAGS_REJECT, DEFAULT_KEPT_FLAGS,
+                                 FLAG_BITS, flags_reject_mask)
 from sedfit.core.validate import require_enum, require_keys
 
 # ------------------------------------
@@ -42,7 +45,8 @@ RECIPE_REQUIRED = ("reference", "sources")
 SOURCE_ENTRY_KEYS = ("source", "role", "bands")
 SOURCE_ENTRY_REQUIRED = ("source", "role")
 SPHEREX_KEYS = ("cuts", "binning")
-CUTS_KEYS = ("fit_ql_max", "flags_reject", "drop_local_bkg")
+CUTS_KEYS = ("fit_ql_max", "flags", "flags_reject", "drop_local_bkg")
+FLAG_CHOICES = ("keep", "drop")
 BINNING_KEYS = ("split_um", "blue_merge_dlam_um", "red_bin_resolution")
 
 
@@ -108,6 +112,30 @@ class Recipe:
 # Parsing
 # ------------------------------------
 
+def _flags_by_name(label: str, raw: object) -> int:
+    """The reject bitmask from flag names marked keep or drop.
+
+    A flag the map leaves out keeps its default: SOURCE and OUTLIER kept,
+    every other flag dropped.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must map flag names to 'keep' or 'drop'")
+    unknown = sorted(set(raw) - set(FLAG_BITS))
+    if unknown:
+        raise ValueError(f"{label}: unknown flags {unknown}; the known flags "
+                         f"are {sorted(FLAG_BITS)}")
+    for name, choice in raw.items():
+        if choice not in FLAG_CHOICES:
+            raise ValueError(f"{label}.{name} must be 'keep' or 'drop', "
+                             f"got {choice!r}")
+    if raw.get("SOURCE") == "drop":
+        raise ValueError(f"{label}.SOURCE is set on every forced-photometry "
+                         f"row; dropping it drops every visit")
+    kept = {name for name in DEFAULT_KEPT_FLAGS if name not in raw}
+    kept |= {name for name, choice in raw.items() if choice == "keep"}
+    return flags_reject_mask(kept)
+
+
 def _parse_spherex_block(label: str, raw: dict) -> SpherexBlock:
     require_keys(label, raw, allowed=SPHEREX_KEYS, required=())
     cuts_raw = raw.get("cuts", {})
@@ -115,7 +143,14 @@ def _parse_spherex_block(label: str, raw: dict) -> SpherexBlock:
     fit_ql_max = cuts_raw.get("fit_ql_max")
     if fit_ql_max is not None and not isinstance(fit_ql_max, (int, float)):
         raise ValueError(f"{label}.cuts.fit_ql_max must be a number or null")
-    flags_reject = cuts_raw.get("flags_reject", DEFAULT_FLAGS_REJECT)
+    if "flags" in cuts_raw and "flags_reject" in cuts_raw:
+        raise ValueError(f"{label}.cuts: give flags or flags_reject, "
+                         f"not both")
+    if "flags" in cuts_raw:
+        flags_reject = _flags_by_name(f"{label}.cuts.flags",
+                                      cuts_raw["flags"])
+    else:
+        flags_reject = cuts_raw.get("flags_reject", DEFAULT_FLAGS_REJECT)
     if not isinstance(flags_reject, int) or flags_reject < 0:
         raise ValueError(f"{label}.cuts.flags_reject must be a non-negative "
                          f"integer bitmask")
@@ -127,10 +162,13 @@ def _parse_spherex_block(label: str, raw: dict) -> SpherexBlock:
     require_keys(f"{label}.binning", binning_raw, allowed=BINNING_KEYS,
                  required=())
     split_um = binning_raw.get("split_um")
-    if split_um is not None and not (isinstance(split_um, (int, float))
-                                     and split_um > 0):
+    if split_um is not None and (isinstance(split_um, bool)
+                                 or not isinstance(split_um, (int, float))
+                                 or split_um < 0):
         raise ValueError(f"{label}.binning.split_um must be null or a "
-                         f"positive observed-frame wavelength [micron]")
+                         f"non-negative observed-frame wavelength "
+                         f"[micron]; 0 averages every visit within one "
+                         f"resolution element")
     blue = binning_raw.get("blue_merge_dlam_um", 0.001)
     red = binning_raw.get("red_bin_resolution", 1.0)
     for key, value in (("blue_merge_dlam_um", blue),

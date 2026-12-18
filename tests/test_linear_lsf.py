@@ -40,8 +40,8 @@ def _narrow_templates(directory, n: int = 3) -> list:
     paths = []
     for k in range(n):
         flux = np.ones_like(wave) * (1.0 + 0.1 * k)
-        for centre in rng.uniform(4400.0, 6100.0, 40):
-            flux -= 0.25 * np.exp(-0.5 * ((wave - centre) / 1.0) ** 2)
+        for center in rng.uniform(4400.0, 6100.0, 40):
+            flux -= 0.25 * np.exp(-0.5 * ((wave - center) / 1.0) ** 2)
         path = directory / f"ssp_narrow_t{k:02d}.dat"
         np.savetxt(path, np.c_[wave, flux], fmt="%14.4f %.6e")
         paths.append(path)
@@ -86,7 +86,7 @@ def test_a_resolution_takes_a_constant_or_a_table_not_both() -> None:
 
 def test_the_packaged_curve_resolves_by_set_name(c3k) -> None:
     assert resolve_resolution_file("ssp_c3k_a").name == "resolution.txt"
-    # DESIGN 17.2a: R = 3000 over 2750-9100 A rest, not full C3K's 10000
+    # FSPS ships C3K downsampled: R = 3000 over 2750-9100 A rest
     assert c3k.sigma_kms(np.array([5000.0]))[0] == pytest.approx(
         C3K_SIGMA_KMS, abs=1e-3)
 
@@ -204,7 +204,7 @@ def test_degrading_leaves_masked_channels_out_of_the_average(c3k) -> None:
     out_flux, out_error = lsf.degrade(flux, np.ones_like(WAVE), fitted, 0.3)
     assert out_flux[fitted].max() < 1.001
     assert np.array_equal(out_flux[~fitted], flux[~fitted])
-    # smoothing correlates neighbours, so the diagonal variance falls
+    # smoothing correlates neighbors, so the diagonal variance falls
     assert out_error[fitted].max() < 1.0
 
 
@@ -239,3 +239,39 @@ def test_a_supplied_lsf_returns_the_intrinsic_dispersion(basis, tmp_path
     assert ignored.sigma_kms > supplied.sigma_kms + 10.0
     # a symmetric kernel does not move a centroid: z survives either way
     assert ignored.redshift == pytest.approx(supplied.redshift, abs=2e-5)
+
+
+def test_undersampling_reports_what_the_policy_could_not_correct() -> None:
+    """`plan` zeroes the extra broadening where the library is already wider,
+    and nothing else records that the model then cannot produce a feature as
+    narrow as the data holds. Dispersion and light fractions are reported
+    regardless, so the flag is the only way a consumer can know."""
+    wave = np.arange(5000.0, 9000.0, 1.25)
+    data = Resolution(unit="sigma_kms", constant=40.0, frame="vacuum")
+    for width, want_fraction in ((20.0, 0.0), (100.0, 1.0)):
+        lsf = LineSpread(wave, data,
+                         Resolution(unit="sigma_kms", constant=width,
+                                    frame="vacuum"),
+                         on_undersampled="ignore")
+        got = lsf.undersampling(0.3)
+        assert got["fraction"] == pytest.approx(want_fraction)
+        if want_fraction == 0.0:
+            assert got["width_ratio"] is None and got["range_A"] is None
+        else:
+            assert got["width_ratio"] == pytest.approx(100.0 / 40.0)
+            assert got["range_A"] == [pytest.approx(wave[0]),
+                                      pytest.approx(wave[-1])]
+
+
+def test_undersampling_counts_only_the_fitted_channels() -> None:
+    wave = np.arange(5000.0, 9000.0, 1.25)
+    fitted = np.zeros(wave.size, bool)
+    fitted[: wave.size // 4] = True
+    lsf = LineSpread(wave,
+                     Resolution(unit="sigma_kms", constant=40.0,
+                                frame="vacuum"),
+                     Resolution(unit="sigma_kms", constant=100.0,
+                                frame="vacuum"),
+                     on_undersampled="ignore", fitted=fitted)
+    assert lsf.undersampling(0.3)["fraction"] == pytest.approx(1.0)
+    assert lsf.undersampling(0.3)["range_A"][1] < wave[wave.size // 4]

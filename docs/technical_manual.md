@@ -349,9 +349,30 @@ on implicitly-consumed bands is enforced at build time by
 The `spherex` block is tri-state: **absent** (the build hard-errors when
 the target declares a SPHEREx table), **null** (deliberate exclusion), or
 a block of cuts and binning — `cuts` being `fit_ql_max` (null),
-`flags_reject` (`DEFAULT_FLAGS_REJECT`) and `drop_local_bkg` (false),
+`flags` or `flags_reject` (not both), and `drop_local_bkg` (false),
 and `binning` being `split_um` (null), `blue_merge_dlam_um` (0.001) and
 `red_bin_resolution` (1.0).
+
+By default a visit is kept when its only flags are `SOURCE` (set on
+every forced-photometry row) and `OUTLIER` (a pixel more than 2σ above
+its surroundings, which a faint galaxy's own light sets); any other bit
+in 0–39, named or not, rejects it. `flags` maps names from
+`spherex.FLAG_BITS` to `keep` or `drop` over that default —
+`{"OUTLIER": "drop"}` rejects OUTLIER visits too, and dropping
+`SOURCE` is refused — while `flags_reject` gives the reject bitmask
+itself. The build sidecar records the mask as `flags_reject` and the
+flags it lets through as `flags_kept`.
+
+`split_um` is the observed wavelength [µm] below which only visits
+within `blue_merge_dlam_um` merge; above it, visits merge within
+`red_bin_resolution` local resolution elements, and 0 merges that way
+everywhere. Null places the split at (1 + z_ref) × 2.40 µm, the rest
+wavelength where FSPS's C3K spectra drop from a resolving power of 500
+to 50. That carries the target's known redshift into its channels, so
+a fit that solves for redshift (eazy without `z_fixed`, Prospector with
+`fit_redshift`) refuses a table built that way. The build sidecar
+records the split and where it came from (`split_from`: `recipe` or
+`z_ref`).
 
 Recipe keys. Required: `reference`, `sources`. Optional: `description`
 and `min_coverage` (default 0.98, in (0, 1]). A source entry takes
@@ -506,12 +527,28 @@ tokens restricted to `policy.QA_GATE_TOKENS`).
 `engine` `quick`, `mode` `combo` (`single` is what writes
 `singles.csv`), **`z_min` `0.05`, `z_max` `0.16`**, `z_step` `0.001`,
 `z_step_type` `linear`, `z_fixed` `null` (must lie strictly inside the
-grid), `template_pattern` `*_spec.dat`, `tef` `true`, `tef_file` `null`,
-`tef_scale` `1.0`, `tef_lnp` `true`, `prior` `false`, `prior_file`
-`null`, `prior_filter` `null`, `fitter` `nnls`, `n_proc` `4`,
-`extra_params` `{}`, `save_zcoeffs` `false`. Under `engine: quick`, a
-`prior`, a non-`nnls` `fitter` and any `extra_params` are hard errors
-naming `engine: eazy-py` as the remedy.
+grid), `template_pattern` `*_spec.dat`, `tef` `true`, `tef_file` `null`
+(the packaged `TEMPLATE_ERROR.eazy_v1.0`), `tef_scale` `0.25` (the
+amplitude for that curve; another curve needs its own), `tef_lnp`
+`true`, `prior` `false`, `prior_file` `null`, `prior_filter` `null`,
+`fitter` `nnls`, `n_proc` `4`, `extra_params` `{}`, `save_zcoeffs`
+`false`, `clip_channels` `null`. Under `engine: quick`, a `prior`, a
+non-`nnls` `fitter` and any `extra_params` are hard errors naming
+`engine: eazy-py` as the remedy; `clip_channels` under
+`engine: eazy-py` is the converse error.
+
+**`clip_channels`** (quick engine only) drops channels that no template
+mix can follow. `null` turns it off; an object turns it on, with
+`sigma` `5.0`, `rounds` `3` and `max_channels` `10` for any key it
+leaves out. After the scan, at the grid redshift of lowest chi-square,
+every channel in use more than `sigma` standard deviations from the
+best template mix (template error included) is dropped and the scan
+repeated, for at most `rounds` rounds; a round that would take the
+total past `max_channels` drops nothing and ends the search. No known
+redshift enters. Dropped channels leave `ok_data`, so `n_bands`,
+`redchi2` and the percentiles describe the channels actually fit
+(§5.3). A null block leaves a config's run identity unchanged, because
+canonical JSON drops nulls (§5.5).
 
 The redshift-grid defaults are a **narrow, sample-specific window**. A
 config that omits them fits 0.05–0.16 and says nothing about it; set
@@ -677,16 +714,37 @@ config builds exactly the objects it always did.
 ### 4.6 Analysis (`sedfit/analysis/`)
 
 `plots.py` holds the unified SED figure and its axis conventions;
-producers live in the backends and hand it plain arrays. `lines.py`
-carries the line catalogs — all vacuum, ordered by wavelength — and the
-matplotlib annotation helpers; `load_emission_lines` refines the curated
-emission wavelengths against the packaged FSPS `emlines_info.dat`.
-`ew.py` measures equivalent widths against a two-sided fitted continuum.
+producers live in the backends and hand it plain arrays. It is the only
+module here: line-annotation catalogs and equivalent-width measurement
+live in the standalone `prospector_sed_fitting` engine, which owns the
+posterior-spectra figure suite that consumes them.
 
-`ew.compute_ew_batch` and `ew.print_ew_table` have **no caller inside
-this package**. They serve the posterior-spectra figure suite in the
-standalone `prospector_sed_fitting` engine, which is kept live for
-exactly that reason.
+### 4.7 The linear backend (`sedfit/backends/linear/`)
+
+| Module | Role |
+|---|---|
+| `basis.py` | Loads a template set, broadens it to a trial dispersion, and shifts it to a trial redshift. Holds the cosmic-clock age limit and the per-template ages the ceiling reads. |
+| `gas.py` | Emission and absorption line columns, built analytically as Gaussians at observed wavelength. Carries ratio-locked groups and ratio-bounded cones. |
+| `lsf.py` | The instrument line-spread function against the template library's own resolution, applied as a quadrature difference in the observed frame. |
+| `physics.py` | Coherence checks on a fitted line set: case B Balmer floors, density doublets, ionization ceilings, and the presence pairs. Reported, never enforced. |
+| `fitting.py` | The engine: the design at one `(z, sigma)`, the solve, the grid and simplex over redshift and dispersion, Hessian errors, and the per-line measurements. |
+| `runner.py` | `plan` and `run`: the resolved call, the band-coverage report, the staged run directory, `fit.json` and `model.npz`. |
+
+**The model.** `fit_spectrum` fits a template basis with non-negative
+amplitudes, a Chebyshev calibration, an optional fixed multiplicative
+transmission curve, and optional emission and interstellar-absorption
+columns. `continuum_model` selects whether the polynomial multiplies the
+source rows or is added beside them; see §6.7. Redshift and dispersion
+come from a grid pass followed by a Nelder-Mead polish, with errors from
+the curvature at the minimum. There is no sampler and no prior: a fit is
+seconds, not hours.
+
+**It writes its own run directory.** A `linear` config parses, resolves
+and hashes like any other, but `plan_job` refuses it by name and
+`sedfit fit`, `batch` and `plot` do not reach it. `runner.run` stages the
+directory itself and appends to a local `manifest.jsonl` rather than the
+roster's central manifest, so linear runs carry the same content-addressed
+identity without appearing in the photometry campaign's ledger.
 
 ---
 
@@ -755,6 +813,9 @@ detected — rebuild deliberately when the photometry moves.
 
 ### 5.3 The run directory
 
+This section covers the eazy and Prospector backends; the linear
+backend stages its own directory, described in 5.8.
+
 ```
 <target.dir>/SED/<recipe>/<backend>/<run_id>-<label>/
     config.json             the fully resolved configuration
@@ -795,7 +856,9 @@ apart by `engine.info` and the manifest's `engine` field.
 **The eazy tables.** `summary.csv` carries `id, n_bands, z_ml, z_chi2,
 chi2_best, n_active, redchi2, z025, z160, z500, z840, z975`, plus
 `z_fixed, chi2_fixed, n_active_fixed, redchi2_fixed` under `z_fixed` and
-`single_template, z_single, chi2_single` in single mode. `singles.csv`
+`single_template, z_single, chi2_single` in single mode, and `n_clipped`
+under `clip_channels`, whose dropped channels `arrays.npz` keeps as
+`clipped`, an objects × bands mask. `singles.csv`
 carries `id, template, z_best, chi2_min, ampl`; `catalog.csv` carries
 `id` and an `f_<band>` / `e_<band>` pair per band.
 
@@ -857,6 +920,13 @@ asymmetry on `template_pattern`: the pattern string is stripped, but the
 files it resolves to are hashed, so changing it still changes `run_id`
 whenever it changes *which* spectra are selected.
 
+**Nulls** are dropped from the canonical JSON before hashing, so an
+option whose default is null (`qa_gates`, `prospector.spectrum`,
+`eazy.clip_channels`) leaves the identity of every config that omits
+it unchanged. A changed non-null default, such as `eazy.tef_scale`,
+changes the identity of every config that relies on it, as it changes
+the fit.
+
 **Separate** from the hash: the machinery stamp. Two runs with the same
 `run_id` and different package versions are the same science computed by
 different software; `stage_run` reports that and requires `force` to
@@ -896,6 +966,69 @@ a source was dropped.
 
 ---
 
+### 5.8 The linear run directory
+
+The linear backend stages its own directory rather than going through
+`jobs.py`, so its layout and its manifest differ from the two photometric
+backends above.
+
+```
+<out_dir>/<run_id>[-<label>]/
+    config.json                 the fully resolved configuration
+    spectrum.csv                the spectrum, byte-for-byte
+    spectrum.provenance.json    its sidecar, copied
+    manifest.json               this run's manifest row
+    fit.json                    the fit
+    model.npz                   the arrays behind it
+<out_dir>/manifest.jsonl        append-only, one row per run
+```
+
+`manifest.jsonl` is local to `out_dir`; a linear run never appends to the
+roster's central `runs.jsonl`, and `sedfit manifest` does not read it.
+
+**`fit.json`** carries the fitted parameters (`redshift`,
+`redshift_error`, `sigma_kms`, `sigma_error`, `sigma_pinned`, `chi2`,
+`dof`, `n_clipped`, `error_method`), the search (`delta_chi2`, `minima`,
+`grid_n_poly_iter`, `scan`), the resolved model declaration
+(`poly_domain`, `poly_wave_frame`, `normalize_range`, `transmission`,
+`gas`, `absorption`, `lsf`, `template_resolution`), the solution
+(`amplitudes`, `light_fractions`, `chebyshev_coefficients`), and the
+reported measurements: `gas_fluxes`, `gas_measurements`, `gas_support`,
+`gas_column_of`, `n_gas_lines_in_band`, `absorption_depths`,
+`absorption_measurements`, `physics_violations`, `presence_violations`,
+`velocity_floor_kms`, `lsf_undersampled`, `poly_min`,
+`poly_fraction_negative`, plus `flux_unit` and the content `digests`.
+
+The two measurement blocks answer a different question from the fluxes
+beside them. `gas_fluxes` and `absorption_depths` are the fitted
+amplitudes, and a non-negative solver returns a positive amplitude for
+noise as readily as for a line, so an amplitude is not evidence.
+`gas_measurements` and `absorption_measurements` carry the significance,
+the signed matched-filter amplitude and the pixel count that say whether
+it is distinguishable from zero. Each is keyed by design column and emits
+one fixed set of keys whatever the column's support, so a consumer may
+enumerate them; both are `null`, rather than empty, when the run declared
+no such block.
+
+Three of those are reports about the fit rather than results from it, and
+a consumer should read them as gates. `physics_violations` and
+`presence_violations` are **empty when nothing was checkable**, not when
+the line set is sound. `poly_min` and `poly_fraction_negative` describe
+the calibration polynomial: under `multiplicative` a negative value there
+means an emission column renders as a trough, and under `additive` both
+are null because the polynomial is a component rather than a factor.
+`gas_column_of` maps each line name to the design column carrying it, so
+a ratio-locked member can be found in `gas_fluxes` under its group name.
+
+**`model.npz`** holds `wave_vac`, `poly_wave`, `flux`, `error`,
+`transmission`, `model`, `fitted`, `redshift_grid`, `sigma_grid` and
+`chi2_grid`, plus `coarse_redshift_grid` and `coarse_chi2` when the run
+came from a blind scan. `chi2_grid` is **unconstrained** even when an age
+ceiling was applied, while `minima[i].chi2` is not: do not difference one
+against the other.
+
+---
+
 ## 6. Extension points
 
 ### 6.1 Adding a band
@@ -914,7 +1047,10 @@ registry** instead: a separate registry JSON passed as `--registry` to
 `load_registry(path)`). Each campaign then owns its band identities, and
 editing one never re-keys the other's runs. Use the same registry for
 every verb of a campaign — the build sidecar's per-band hashes are
-cross-checked at fit time.
+cross-checked at fit time. `batch` and `run` are the exception: they take
+no `--registry` and always load the packaged one, so a campaign built
+against a separate registry must be fitted through `fit`, or the
+cross-check will report drift.
 
 ### 6.2 Adding a provider
 
@@ -1049,8 +1185,30 @@ keys; the file's path is execution-only while its content digest enters
 ### 6.7 A blind redshift from a spectrum alone
 
 `backends/linear` solves for redshift with no photometry and no input
-redshift. Four config blocks turn that into a usable blind fitter; each is
-null by default, so a config that omits them keeps the identity it had.
+redshift. Seven config blocks turn that into a usable blind fitter --
+`gas`, `absorption`, `lsf`, `template_resolution`, `scan`,
+`max_stellar_age` and `transmission` -- each null by default, so a config
+that omits them keeps the identity it had.
+
+**`continuum_model`** selects how the Chebyshev calibration enters the
+model, and the two settings are different models rather than a tuning knob.
+Under `multiplicative` the model is `Cheb(l) * (templates + gas +
+absorption)`: the templates must supply the whole continuum, since every
+amplitude at zero leaves the model identically zero, and the fit alternates
+`n_poly_iter` times between polynomial and amplitudes to converge. Under
+`additive` (**the default**) it is `templates + gas + absorption +
+Cheb(l)`: the polynomial is its own set of free-sign columns solved
+alongside the amplitudes in one pass, so nothing alternates; zero
+amplitudes still leave a usable continuum, which makes the templates
+optional rather than conscripted; and a constant added to the flux is
+absorbed exactly by the polynomial's constant term, so a reported line flux
+is invariant to the spectrum's zero point. A free-sign coefficient is
+carried as a `+T`/`-T` column pair to keep the non-negative solver, and the
+pair counts as one degree of freedom. `pedestal` is refused under
+`additive`, being collinear with the constant term, and `n_poly_iter` there
+counts absorption rounds instead, an absorption column being a fraction of
+the fitted continuum that needs the continuum before it can be built.
+Selecting the model changes every fitted value, so the key enters `run_id`.
 
 **`gas`** adds emission lines as extra NNLS columns, built analytically as
 Gaussians at observed wavelength rather than resampled from files or baked
@@ -1116,9 +1274,17 @@ single-stage scan at production settings over a wide redshift range is tens
 of thousands of evaluations. `z_step_coarse` defaults to **null, meaning
 derived from the basis** rather than fixed: with gas present the narrowest
 feature is a line rather than a stellar absorption trough, and half a coarse
-step must stay inside one line width. The scan returns its coarse grid and
-ranked minima separately from the fit, so a coarse chi-square and a final one
-never share a field.
+step must stay inside one line width. That step is evaluated at the LOW end of
+the grid and held constant across the scan, because a line's width in redshift
+grows as (1 + z) and the low end is therefore the binding case. On a wide scan
+the consequence is that the step is finer than it needs to be everywhere above
+`z_min`, so cost grows linearly in the scanned range rather than
+logarithmically: a scan to z = 3.9 costs 2.6x one to z = 1.5, where spacing
+uniform in log(1 + z) would cost about what the shorter scan costs now. Supply
+`z_step_coarse` explicitly when a wide scan's cost matters more than resolving
+its low-redshift end. The scan returns its coarse grid and ranked minima
+separately from the fit, so a coarse chi-square and a final one never share a
+field.
 
 Every fit — scanned or not — now keeps the grid it scanned and reports the
 distinct local minima with their `delta_chi2` to the winner. A catastrophic
@@ -1129,6 +1295,43 @@ whether that was the right one. Distinctness is a **velocity** separation,
 probability — the variance is diagonal and a spectrum is thousands of
 correlated channels, so any threshold gating a catalog must be calibrated
 against a truth sample first.
+
+**And a calibrated threshold does not transfer to a different `sigma_grid`.**
+The ranking profile is `chi2_grid.min(axis=0)`, minimized over dispersion at
+each redshift, so a different set of dispersion seeds gives a different minimum
+at each redshift, a different profile, and a different gap between the best
+two. Measured across two dispersion grids differing by a SINGLE seed:
+`delta_chi2` moved 1.3% to 18% and the reported minimum count changed, while
+the fitted dispersion stayed bit-identical. Quote the grid beside the number,
+and recalibrate whenever it changes.
+
+The redshift is not untouched either, and the path there is worth following
+because it is not the obvious one. Each of the three stages carries its own
+measurement, and only the last one matters:
+
+| stage | what the seed does to it |
+|---|---|
+| coarse scan | its assumed dispersion moves 12.5 km/s (`median(sigma_grid)`, 205.0 to 217.5) and **the chosen basin does not move at all**, to ~1e-15 |
+| refine | the selected redshift moves 3.7e-08 in z — 0.0045 km/s |
+| polish | amplifies that about **35x**, reaching 0.154 km/s in the final redshift |
+
+The first row is a positive result rather than the absence of one: basin
+selection is robust to the dispersion the coarse pass assumes, which is
+desirable and not automatic — the coarse pass runs at a single dispersion
+precisely because the basin is not supposed to depend on it. The amplification
+is entirely downstream of that.
+
+Two consequences, both inverting the expectation a reader brings:
+
+- **`delta_chi2` is the soft quantity and the redshift is the hard one.** An
+  18% move in the discriminant sits beside a redshift move eight times inside
+  its own quoted error. The discriminant looks like the stable number and is
+  not; the redshift looks fragile and is not.
+- **The polish is start-sensitive at the ~1e-6 level in z.** That is an
+  existence proof on one object, **not** a measured reproducibility floor — it
+  is n = 1. Harmless at survey tolerances, where the useful scale is tens of
+  km/s. It is a term to state for any sub-km/s application of the two-stage
+  path, which this backend is not built for.
 
 ---
 
@@ -1148,6 +1351,21 @@ twice to have both on disk. Inside one batch the flag drives both the
 build and the selection, so they cannot disagree; the trap is across
 invocations, where `sedfit batch --build` followed by `sedfit batch
 --deredden` finds no `_dered` table.
+
+**A bigger basis does not buy a richer linear fit.** Measured on one NNLS
+solve over 3681 pixels, with correlated columns of the kind a dust x age x
+metallicity grid produces: the ACTIVE SET stays at 6-9 templates whether the
+basis has 57 columns or 800. NNLS selects a handful regardless, so inflating a
+correlated basis adds arbitrary selection among near-degenerates rather than
+description — while costing 8.4x more per solve at 400 columns and 22x at 800,
+with the cached broadening going 8.3 MB to 83 MB per dispersion. Note also that
+the calibration polynomial already covers smooth continuum reddening: a
+multiplicative one absorbs it outright, and under an additive one the template
+basis spans most of it while the polynomial supplies the remainder. Either way a
+dust axis in the basis duplicates a freedom the model has and no prior breaks
+the tie. Prefer a small, deliberately chosen basis; the failure mode of a large
+one is a fit that collapses onto a single template and reports light fractions
+that mean nothing.
 
 **A `template_pattern` can silently shrink your basis.** The default
 `*_spec.dat` selects only the 129 Brown spectra of the 160-template
@@ -1219,6 +1437,11 @@ a core install.
 | `test_eazy_backend.py` | Both engines, including quick-versus-official agreement |
 | `test_prospector_backend.py` | Model construction, the error vector, exact filters |
 | `test_jobs.py`, `test_batch.py`, `test_cli.py` | Orchestration, the CLI surface, and the error messages |
+| `test_spectrum.py` | The observed-spectrum file contract, the air/vacuum conversion, the policy transforms |
+| `test_linear_backend.py`, `test_linear_runner.py` | The linear engine and its run directory: recovery, the polynomial coordinate, minima ranking, the blind scan, the dispersion grid, the resolved call `plan` hands back |
+| `test_linear_gas.py`, `test_linear_lsf.py`, `test_linear_physics.py` | Emission-line columns and their ratio locks, the instrument line spread against the library's own resolution, and the physical bounds a fitted line set is reported against |
+| `test_linear_identity.py` | That `fit_spectrum` reproduces its minted bit-level golden |
+| `test_ssp_templates.py` | That the shipped SSP grids reproduce from their generator |
 | `test_layering.py` | That `core/` and `analysis/` import no backend stack |
 | `test_analysis.py` | Line catalogs and equivalent widths |
 | `test_package.py` | That the package imports and carries a version |
@@ -1226,12 +1449,20 @@ a core install.
 `test_eazy_backend.py` skips without the `eazy` extra and
 `test_prospector_backend.py` without `prospector`; everything else,
 including the quick engine's path through the orchestration and the CLI,
-runs on a core install.
+runs on a core install. **The whole linear backend is in that set** — it
+needs only numpy, scipy and pandas, so the spectral half of the package
+tests with no optional dependency at all.
 
-Three tests will fail loudly on an unintended change, and each is
+Four tests will fail loudly on an unintended change, and each is
 deliberate to touch:
 `tests/test_eazy_backend.py::test_quick_vs_official_agreement` pins the
-two engines to each other, and
+two engines to each other;
 `tests/test_fitconfig.py::test_projection_golden` and
 `tests/test_provenance.py::test_run_id_golden` freeze the hash
-projection and the canonical form behind literal run ids.
+projection and the canonical form behind literal run ids; and
+`tests/test_linear_identity.py::test_fit_spectrum_reproduces_its_golden`
+pins the linear engine to a minted bit-level golden — bit-exact on the
+search outputs, and 1e-10 relative on everything derived from chi-square,
+which is the split measured across numpy and scipy releases. Re-mint it
+with `tools/mint_linear_golden.py` only when the numeric stack moves or a
+change to the engine has been justified.

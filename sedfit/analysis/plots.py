@@ -18,10 +18,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import numpy as np
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
 
 # ------------------------------------
 # Shared style
@@ -62,7 +66,7 @@ class SEDPlotData:
 # Axis helpers
 # ------------------------------------
 
-def apply_sed_xaxis(ax, wave) -> None:
+def apply_sed_xaxis(ax: Axes, wave: np.ndarray) -> None:
     """Log wavelength axis with the shared tick set [observed Angstrom]."""
     lo, hi = float(np.min(wave)) * 0.8, float(np.max(wave)) * 1.25
     ax.set_xscale("log")
@@ -76,7 +80,8 @@ def apply_sed_xaxis(ax, wave) -> None:
     ax.set_xlabel(r"$\lambda_{\rm obs}$ ($\AA$)")
 
 
-def _apply_yaxis(ax, flux, model, curves, pad=3.0) -> None:
+def _apply_yaxis(ax: Axes, flux: np.ndarray, model: np.ndarray,
+                 curves: list[tuple], pad: float = 3.0) -> None:
     """Log y-limits from the photometry and curves in view.
 
     The floor pads below the curves' 1st percentile, which keeps a

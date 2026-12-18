@@ -1,3 +1,5 @@
+"""Run directories: staging, self-checks, and the append-only manifest."""
+
 from __future__ import annotations
 
 import json

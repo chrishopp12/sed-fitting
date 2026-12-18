@@ -9,7 +9,7 @@ Six verbs, in workflow order: roster, build, fit, batch, plot, manifest.
 A seventh, run, chains roster, build and batch in one call.
 
 Requirements:
-  - numpy, pandas, astropy (via sedfit.core)
+  - matplotlib; numpy, pandas, astropy (via sedfit.core)
 
 Usage:
   sedfit VERB [options]      -- sedfit --help lists the verbs
@@ -39,12 +39,16 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import matplotlib
 
 from sedfit.batch import DEFAULT_STOP_AFTER_FAILURES
 from sedfit.core.registry import load_registry
 from sedfit.core.roster import load_roster
+
+if TYPE_CHECKING:
+    from sedfit.core.registry import Registry
 
 # The CLI writes figures to files and never opens a window. Library
 # callers keep whatever backend they have already chosen.
@@ -57,7 +61,7 @@ DEFAULT_ROSTER_NAME = "roster.json"
 # Verb handlers
 # ------------------------------------
 
-def _registry(args: argparse.Namespace):
+def _registry(args: argparse.Namespace) -> Registry:
     """The packaged registry, or the one named by --registry."""
     return load_registry(getattr(args, "registry", None))
 
@@ -381,7 +385,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sedfit",
         description="Roster-driven SED assembly and photometric-redshift "
-                    "fitting, with eazy-py and Prospector backends.")
+                    "fitting, with eazy-py, Prospector and linear "
+                    "spectral backends.")
     subparsers = parser.add_subparsers(dest="verb", required=True,
                                        metavar="VERB")
 

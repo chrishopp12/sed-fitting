@@ -10,6 +10,12 @@ DESIGN.md
 CLAUDE*.md
 DESIGN*.md
 session_log*.md
+session_logs/
+migration/
+
+# Generated template grids. tools/make_ssp_templates.py --ages rebuilds
+# any variant on demand; only the shipped sets are tracked.
+sedfit/data/templates/ssp_c3k_a_log12/
 publish.sh
 
 # LaTeX build products

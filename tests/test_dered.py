@@ -1,3 +1,5 @@
+"""Galactic dereddening: the extinction curve and its band factors."""
+
 from __future__ import annotations
 
 import numpy as np

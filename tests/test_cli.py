@@ -1,3 +1,5 @@
+"""The argparse tree, and what each verb does end to end."""
+
 from __future__ import annotations
 
 import copy

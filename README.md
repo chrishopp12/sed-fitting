@@ -1,7 +1,7 @@
 # sedfit
 
-Roster-driven SED assembly and fitting for galaxy samples: eazy-py and
-Prospector backends behind one shared core. One declaration of your
+Roster-driven SED assembly and fitting for galaxy samples: eazy-py,
+Prospector and a linear spectral engine behind one shared core. One declaration of your
 targets and data files drives photometry assembly, fitting, plotting,
 and an append-only run manifest, with full provenance — every run
 directory is self-contained and reproducible from its own contents.
@@ -16,11 +16,14 @@ Highlights:
 - **SPHEREx ingest.** Strict quality-flag filtering and model-matched
   binning of IRSA per-visit spectrophotometry; per-object channels
   become exact narrow-band filters in both backends.
-- **Two backends, one contract.** eazy-py (an official engine plus a
-  vectorized quick engine implemented directly in numpy and scipy) and
+- **Three backends, one contract.** eazy-py (an official engine plus a
+  vectorized quick engine implemented directly in numpy and scipy),
   Prospector (seeded dynesty/emcee, checkpointing, stellar-library
-  assertion). The same photometry table, data policy, and run-identity
-  machinery feed both.
+  assertion), and a linear spectral engine (non-negative least squares
+  over a template basis with emission and interstellar-absorption
+  columns, a Chebyshev calibration, and a blind redshift scan; no
+  sampler, seconds per fit). The same data policy and run-identity
+  machinery feed all three.
 - **Run identity.** Each run directory is named by a hash of the
   resolved configuration, the photometry bytes, and the bandpass
   definitions. A rerun replaces its own directory in place, and a run
@@ -172,11 +175,12 @@ run directory.
 
     sedfit/core/       registry, roster, recipe, sources, generate,
                        validate, table, spherex, synth, stitch, build,
-                       dered, policy, fitconfig, provenance, runs
-                       (light stack only)
+                       dered, policy, fitconfig, provenance, runs,
+                       spectrum, nnls (light stack only)
     sedfit/backends/   eazy (official engine + the quick workhorse),
-                       prospector (dynesty/emcee, seeded, checkpointed)
-    sedfit/analysis/   the unified SED figure, line catalogs, EW
+                       prospector (dynesty/emcee, seeded, checkpointed),
+                       linear (basis, gas, lsf, physics, fitting, runner)
+    sedfit/analysis/   the unified SED figure and its axis conventions
     sedfit/jobs.py     fit-job orchestration (the fit verb's engine)
     sedfit/batch.py    the batch verb: worker pool, resume, report
     sedfit/data/       registry.json, filter curves, templates, TEF

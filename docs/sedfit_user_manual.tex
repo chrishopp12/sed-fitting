@@ -464,12 +464,12 @@ Three more columns are used if you supply them, and ignored if you do
 not: \texttt{target\_ra} and \texttt{target\_dec}, which are checked
 against the galaxy's catalog position and must agree within
 0.5\,arcsec; and \texttt{flags}, which becomes the fit's quality-gate
-column for aperture measurements. Any other column is left alone.
+column for aperture and Sersic measurements. Any other column is left alone.
 
 \begin{notebox}[Where the legal band names live]
 \texttt{sedfit/data/registry.json} lists every band the package knows
---- 37 of them across CFHT, GALEX, J-PLUS, Legacy, Pan-STARRS, SDSS,
-SPHEREx and WISE. Open it to check a spelling; an unrecognized name is
+--- 37 of them across CFHT, GALEX, J-PLUS, Legacy, Pan-STARRS, SDSS
+and WISE. Open it to check a spelling; an unrecognized name is
 a hard error naming what it did not recognize. Watch for the ones that
 do not read the way you would guess: Legacy has \texttt{g r i z} and no
 \texttt{u}, and the WISE bands are \texttt{WISE\_W1}--\texttt{W4} while
@@ -940,7 +940,7 @@ section explains what the less obvious ones mean.
 -{}-config & The fit config JSON. \\
 -{}-label & A suffix for the output directory name. Defaults to the
   \texttt{name} in the fit config. \\
--{}-jobs & A JSON list of \{target, recipe, config\} objects run in
+-{}-jobs & A JSON list of \{target, recipe, config, label?, dered?\} objects run in
   order, instead of naming one. Each may also carry \texttt{label} and
   \texttt{dered} (\texttt{true}/\texttt{false}, overriding
   \texttt{-{}-deredden} for that job). Cannot be combined with
@@ -1109,7 +1109,8 @@ usually tells you whether the problem is in your files or in the fit.
 An eazy run writes two figures into \texttt{plots/} --- three when
 \texttt{z\_fixed} is set, which adds the SED at that fixed redshift. A
 Prospector run writes three different ones: a corner plot of the
-posterior, the sampler trace, and the SED at the best-fit parameters.
+posterior, the sampler trace, and the SED at the best-fit parameters ---
+four when the fit carries a spectrum, which adds the fitted spectrum.
 The two described below are the eazy pair.
 
 \textbf{The SED figure} shows your photometry as points, with error bars,

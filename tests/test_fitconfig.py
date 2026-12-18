@@ -1,3 +1,5 @@
+"""Fit-config parsing, per-backend dispatch, and the hashed projection."""
+
 from __future__ import annotations
 
 import json
@@ -13,8 +15,7 @@ from sedfit.core.fitconfig import (
 )
 from sedfit.core.provenance import canonical_json, run_id
 
-# Re-minted when templates/template_pattern/tef_file left the
-# projection: identity follows template CONTENT, not its path.
+# Identity follows template CONTENT, not its path.
 GOLDEN_PROJECTED_RUN_ID = "d5bcde62db23"
 
 
@@ -68,7 +69,7 @@ def test_eazy_defaults() -> None:
     assert cfg["min_valid_bands"] == 5
     assert cfg["err_floor"] == 0.05
     assert cfg["eazy"]["engine"] == "quick"
-    assert cfg["eazy"]["tef"] and cfg["eazy"]["tef_scale"] == 1.0
+    assert cfg["eazy"]["tef"] and cfg["eazy"]["tef_scale"] == 0.25
     assert cfg["eazy"]["z_step_type"] == "linear"
 
 
@@ -99,9 +100,9 @@ def test_strict_keys_and_discriminants() -> None:
 def test_backend_exclusion_scales_past_two() -> None:
     """Every non-selected backend block is rejected, not just one.
 
-    With two backends the old "the other one" formulation was correct, so
-    this pins the property rather than today's behavior: a third name must
-    not slip a stray block through to be silently stripped.
+    With two backends "the other one" is enough to be right by accident, so
+    this pins the general property: a third name cannot slip a stray block
+    through to be silently stripped.
     """
     _fails(_eazy(linear=_linear_block()), "illegal under")
     with pytest.raises(ValueError, match="illegal under") as excinfo:
@@ -114,8 +115,9 @@ def test_backend_exclusion_scales_past_two() -> None:
 def test_backend_without_a_parser_raises(monkeypatch) -> None:
     """A backend in BACKENDS with no parser errors instead of misrouting.
 
-    The dispatch used to end in a bare `else` that meant prospector, so an
-    unparsed backend was told it needed a prospector block.
+    The error names the backend that has no parser. A dispatch falling
+    through to one named backend would instead report a missing block for
+    that backend, naming neither the real one nor the reason.
     """
     monkeypatch.setattr(fitconfig, "BACKENDS",
                         fitconfig.BACKENDS + ("nonesuch",))
@@ -211,7 +213,8 @@ def test_resolution() -> None:
 
 
 def test_projection_golden() -> None:
-    cfg = parse_fit_config(_eazy(name="golden", eazy={"z_fixed": 0.106}))
+    cfg = parse_fit_config(_eazy(name="golden", eazy={"z_fixed": 0.106,
+                                                      "tef_scale": 1.0}))
     resolved = resolve_config(cfg, target_z_ref=0.106,
                               reference_redshift=0.106)
     projected = hash_projection(resolved, digests={"tef": "abc123"})
@@ -229,6 +232,34 @@ def test_projection_golden() -> None:
     drifted = run_id(hash_projection(resolved, digests={"tef": "def456"}),
                      "p" * 64, "q" * 64)
     assert drifted != rid
+
+
+def test_clip_channels_block() -> None:
+    """Off by default; an object fills its defaults and is validated."""
+    assert parse_fit_config(_eazy())["eazy"]["clip_channels"] is None
+    clip = parse_fit_config(_eazy(eazy={"clip_channels": {"sigma": 4.0}}))
+    assert clip["eazy"]["clip_channels"] == {"sigma": 4.0, "rounds": 3,
+                                             "max_channels": 10}
+    _fails(_eazy(eazy={"clip_channels": 5}), "null or an object")
+    _fails(_eazy(eazy={"clip_channels": {"sigma": 0}}), "sigma")
+    _fails(_eazy(eazy={"clip_channels": {"rounds": 0}}), "rounds")
+    _fails(_eazy(eazy={"clip_channels": {"max_channels": 2.5}}),
+           "max_channels")
+    _fails(_eazy(eazy={"clip_channels": {"floor": 1}}), "unknown keys")
+    _fails(_eazy(eazy={"engine": "eazy-py", "clip_channels": {}}),
+           "quick-engine option")
+
+
+def test_clip_channels_off_keeps_identity() -> None:
+    """A null block leaves the run identity of a config unchanged."""
+    def identity(eazy: dict) -> str:
+        resolved = resolve_config(parse_fit_config(_eazy(eazy=eazy)),
+                                  target_z_ref=0.106)
+        return run_id(hash_projection(resolved), "p" * 64, "q" * 64)
+
+    plain = identity({})
+    assert identity({"clip_channels": None}) == plain
+    assert identity({"clip_channels": {}}) != plain
 
 
 def test_identity_follows_template_content_not_its_path(tmp_path) -> None:
@@ -366,12 +397,50 @@ def test_every_backend_declares_its_execution_only_fields() -> None:
         f"Declare an empty tuple if there is genuinely nothing to strip.")
 
 
+def test_blocks_of_one_shape_strip_the_same_keys() -> None:
+    """Two blocks parsed by one parser must project identically.
+
+    `gas` and `absorption` share `_parse_linear_gas`; `lsf` and
+    `template_resolution` share `_parse_resolution`. A key stripped from one
+    and kept in the other puts a file path in one block's identity and not
+    its sibling's, so the same line list forks `run_id` depending on which
+    block names it.
+    """
+    contents = {"lines": "/tmp/list.txt", "presence_min_significance": 3.0}
+    curve = {"unit": "sigma_kms", "file": "/tmp/curve.txt"}
+    for a, b, block in (("gas", "absorption", contents),
+                        ("lsf", "template_resolution", curve)):
+        first = fitconfig.hash_projection(
+            {"backend": "linear", "linear": {a: dict(block)}})["linear"][a]
+        second = fitconfig.hash_projection(
+            {"backend": "linear", "linear": {b: dict(block)}})["linear"][b]
+        assert first == second, (
+            f"linear.{a} and linear.{b} have the same shape but project "
+            f"differently: {first} vs {second}")
+
+
+def test_no_declared_path_survives_the_projection() -> None:
+    """A path in the identity forks every run_id when the repo moves."""
+    sentinel = "/sentinel/does/not/exist.txt"
+    config = {"backend": "linear", "linear": {
+        "templates": sentinel, "template_pattern": sentinel,
+        "gas": {"lines": sentinel},
+        "absorption": {"lines": sentinel},
+        "lsf": {"unit": "sigma_kms", "file": sentinel},
+        "template_resolution": {"unit": "sigma_kms", "file": sentinel},
+        "transmission": {"file": sentinel},
+        "spectrum": {"file": sentinel}}}
+    rendered = json.dumps(fitconfig.hash_projection(config))
+    assert sentinel not in rendered, (
+        f"a path reached the hashed projection: {rendered}")
+
+
 def test_execution_only_table_reaches_any_depth_and_tolerates_gaps(
         monkeypatch) -> None:
     """The projection follows the table down, and skips what is not there.
 
-    The branch-per-backend form it replaced could only reach the two blocks
-    it named by hand.
+    A declared path resolves at any depth, and one whose block is absent or
+    null is a no-op rather than an error.
     """
     monkeypatch.setitem(fitconfig.EXECUTION_ONLY, ("linear", "spectrum"),
                         ("file",))
@@ -408,8 +477,8 @@ def test_qa_gates_config() -> None:
 
 
 def test_qa_gates_null_preserves_identity() -> None:
-    resolved = resolve_config(parse_fit_config(_eazy(name="golden",
-                                                     eazy={"z_fixed": 0.106})),
+    resolved = resolve_config(parse_fit_config(_eazy(
+        name="golden", eazy={"z_fixed": 0.106, "tef_scale": 1.0})),
                               target_z_ref=0.106, reference_redshift=0.106)
     assert resolved["qa_gates"] is None
     projected = hash_projection(resolved, digests={"tef": "abc123"})
@@ -467,3 +536,90 @@ def test_the_new_blocks_are_null_by_default() -> None:
     block = parse_fit_config(_linear())["linear"]
     for key in ("gas", "lsf", "template_resolution", "scan", "transmission"):
         assert block[key] is None
+
+
+def test_ratio_bounded_defaults_off_and_null_takes_the_shipped_table() -> None:
+    """A cone changes every fitted value, so an absent key must not turn one
+    on; null resolves to the shipped limits rather than to nothing."""
+    from sedfit.core.fitconfig import (LINEAR_GAS_RATIO_BOUNDED,
+                                       _parse_linear_gas)
+
+    assert _parse_linear_gas("gas", {"lines": "optical"})["ratio_bounded"] == []
+    assert _parse_linear_gas(
+        "gas", {"lines": "optical", "ratio_bounded": []})["ratio_bounded"] == []
+    resolved = _parse_linear_gas(
+        "gas", {"lines": "optical", "ratio_bounded": None})["ratio_bounded"]
+    assert len(resolved) == len(LINEAR_GAS_RATIO_BOUNDED)
+    assert [g["name"] for g in resolved] == [g["name"]
+                                             for g in LINEAR_GAS_RATIO_BOUNDED]
+
+
+@pytest.mark.parametrize("bounded,message", [
+    ("no", "must be null or a list"),
+    ([{"name": "X", "lines": ["a"], "bounds": [1.0, 2.0]}], "exactly two"),
+    ([{"name": "X", "lines": ["a", "b"], "bounds": [2.0, 1.0]}], "increasing"),
+    ([{"name": "X", "lines": ["a", "b"], "bounds": [0.0, 1.0]}], "positive"),
+    ([{"name": " ", "lines": ["a", "b"], "bounds": [1.0, 2.0]}], "non-empty"),
+])
+def test_a_malformed_ratio_bounded_block_is_refused(bounded, message) -> None:
+    from sedfit.core.fitconfig import _parse_linear_gas
+
+    with pytest.raises(ValueError, match=message):
+        _parse_linear_gas("gas", {"lines": "optical",
+                                  "ratio_bounded": bounded})
+
+
+def test_max_stellar_age_binds_in_the_scan_and_resolves_its_cosmology(
+        ) -> None:
+    """Null leaves every existing identity alone; a block resolves to the
+    four numbers the limit depends on, all of which reach run_id.
+
+    `in_scan` defaults ON. Ranking candidates on a model that offers
+    impossible templates and then constraining only the leading few means a
+    candidate outside that head is never scored under the physics its own
+    redshift implies."""
+    from sedfit.core.fitconfig import LINEAR_AGE_DEFAULTS, _parse_linear_age
+
+    got = _parse_linear_age("age", {})
+    assert got == LINEAR_AGE_DEFAULTS
+    assert set(got) == {"z_form", "h0", "omega_m", "in_scan"}
+    assert got["in_scan"] is True
+    assert _parse_linear_age("age", {"in_scan": False})["in_scan"] is False
+    assert _parse_linear_age("age", {"z_form": 6.0})["z_form"] == 6.0
+
+
+@pytest.mark.parametrize("block,message", [
+    ({"z_form": -1.0}, "positive"),
+    ({"omega_m": 0.0}, "positive"),
+    ({"omega_m": 1.0}, "must lie in"),
+    ({"h0": 0.0}, "positive"),
+    ({"in_scan": "yes"}, "true or false"),
+    ({"nope": 1}, "unrecognized|unexpected|allowed"),
+])
+def test_a_malformed_max_stellar_age_block_is_refused(block, message) -> None:
+    from sedfit.core.fitconfig import _parse_linear_age
+
+    with pytest.raises(ValueError, match=message):
+        _parse_linear_age("age", block)
+
+
+def test_absorption_defaults_to_off_and_parses_like_the_gas_block() -> None:
+    """Same block shape as `gas`: the columns differ only in sign and in
+    being scaled by the fitted continuum, so they share a parser."""
+    from sedfit.core.fitconfig import _parse_linear_gas
+
+    got = _parse_linear_gas("absorption", {"lines": "interstellar_uv"})
+    assert got["lines"] == "interstellar_uv"
+    assert got["ratio_bounded"] == []
+    with pytest.raises(ValueError, match="lines"):
+        _parse_linear_gas("absorption", {})
+
+
+def test_rescore_max_defaults_to_ten_and_is_validated() -> None:
+    from sedfit.core.fitconfig import _parse_linear_scan
+
+    assert _parse_linear_scan("scan", {})["rescore_max"] == 10
+    assert _parse_linear_scan("scan", {"rescore_max": 3})["rescore_max"] == 3
+    for bad in (0, -1, 2.5, True, "10"):
+        with pytest.raises(ValueError, match="integer >= 1"):
+            _parse_linear_scan("scan", {"rescore_max": bad})

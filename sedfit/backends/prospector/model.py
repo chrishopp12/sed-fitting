@@ -68,7 +68,7 @@ def logtau_to_tau(logtau: float | np.ndarray = 0,
 # Shared model-building helpers
 # ------------------------------------
 
-def _set_zred(model_params, cfg: dict) -> None:
+def _set_zred(model_params: dict, cfg: dict) -> None:
     from prospect.models import priors
     from prospect.models.priors import ClippedNormal
 
@@ -92,7 +92,7 @@ def _set_zred(model_params, cfg: dict) -> None:
     model_params["zred"]["disp_floor"] = ZRED_INIT_DISP
 
 
-def _set_nebular(model_params, p: dict) -> None:
+def _set_nebular(model_params: dict, p: dict) -> None:
     from prospect.models import priors, transforms
     from prospect.models.templates import TemplateLibrary
 
@@ -112,7 +112,7 @@ def _set_nebular(model_params, p: dict) -> None:
                                                           maxi=-2.0)
 
 
-def _set_dust_emission(model_params) -> None:
+def _set_dust_emission(model_params: dict) -> None:
     from prospect.models import priors
     from prospect.models.templates import TemplateLibrary
 
@@ -122,7 +122,7 @@ def _set_dust_emission(model_params) -> None:
     model_params["duste_qpah"]["prior"] = priors.TopHat(mini=0.0, maxi=7.0)
 
 
-def _set_agn(model_params) -> None:
+def _set_agn(model_params: dict) -> None:
     from prospect.models import priors
     from prospect.models.templates import TemplateLibrary
 
@@ -136,7 +136,7 @@ def _set_agn(model_params) -> None:
     model_params["add_agn_dust"]["init"] = True
 
 
-def _set_spectrum(model_params, spec_cfg: dict) -> None:
+def _set_spectrum(model_params: dict, spec_cfg: dict) -> None:
     """Model parameters for a joint photometry+spectrum fit.
 
     Smoothing is always declared explicitly: prospect's smoothspec
@@ -198,8 +198,8 @@ def _set_spectrum(model_params, spec_cfg: dict) -> None:
             "init": spec_cfg["eline_sigma_kms"]}
 
 
-def _set_sp_prior(model_params, name: str, prior_type: str, prior_spec,
-                  init) -> None:
+def _set_sp_prior(model_params: dict, name: str, prior_type: str,
+                  prior_spec: list[float], init: float) -> None:
     from prospect.models import priors
     from prospect.models.priors import ClippedNormal
 
@@ -372,7 +372,9 @@ class _NormMixin:
 
     norm_groups = None
 
-    def predict(self, theta, obs=None, sps=None, sigma_spec=None, **extras):
+    def predict(self, theta: np.ndarray, obs: dict | None = None,
+                sps: CSPSpecBasis | FastStepBasis | None = None,
+                sigma_spec: np.ndarray | None = None, **extras):
         """The parent prediction, with each norm group's bands rescaled
         by its own free normalization parameter."""
         spec, phot, x = super().predict(
@@ -396,7 +398,7 @@ class _NormPolySpecModel(_NormMixin, PolySpecModel):
     while the photometry anchors the absolute scale."""
 
 
-def _set_free_norms(model_params, p: dict) -> None:
+def _set_free_norms(model_params: dict, p: dict) -> None:
     from prospect.models import priors
 
     lo, hi = p["free_norm_prior"]
@@ -407,7 +409,7 @@ def _set_free_norms(model_params, p: dict) -> None:
         }
 
 
-def attach_norm_masks(model, obs: dict, cfg: dict,
+def attach_norm_masks(model: SpecModel, obs: dict, cfg: dict,
                       registry: Registry) -> None:
     """Bind each <INST>_norm parameter to its bands in obs order.
 
@@ -471,7 +473,7 @@ def build_sps(cfg: dict) -> CSPSpecBasis | FastStepBasis:
     return CSPSpecBasis(zcontinuous=1)
 
 
-def spectral_library(sps) -> tuple[str, str]:
+def spectral_library(sps: CSPSpecBasis | FastStepBasis) -> tuple[str, str]:
     """(isochrones, spectral_library) of the compiled FSPS build."""
     try:
         libs = sps.ssp.libraries
@@ -482,7 +484,8 @@ def spectral_library(sps) -> tuple[str, str]:
         return "unknown", "unknown"
 
 
-def assert_stellar_library(sps, required: str) -> None:
+def assert_stellar_library(sps: CSPSpecBasis | FastStepBasis,
+                           required: str) -> None:
     """Hard error when the live FSPS build is not the declared library.
 
     The env choice alone must not silently select the physics: a config

@@ -154,9 +154,9 @@ against, and the build says so rather than guessing.
 }
 ```
 
-(The real file also sets `min_snr_broadband`, `min_valid_bands`, `tef`,
-`tef_scale` and `z_step_type` explicitly, all at their defaults — read
-it alongside this.)
+(The real file also sets `min_snr_broadband`, `min_valid_bands`, `tef`
+and `z_step_type` explicitly, all at their defaults, and `tef_scale` at
+`1.0`, four times the default — read it alongside this.)
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -180,7 +180,7 @@ basis; `template_pattern` picks which files in it are spectra.
 and says nothing about it, so set them for your own sample as
 `fit_quick.json` does. The other `eazy` defaults: `mode` `combo`
 (`single` is what writes `singles.csv`), `z_step_type` `linear`,
-`z_fixed` `null`, `tef` `true`, `tef_file` `null`, `tef_scale` `1.0`,
+`z_fixed` `null`, `tef` `true`, `tef_file` `null`, `tef_scale` `0.25`,
 `tef_lnp` `true`, `prior` `false`, `fitter` `nnls`, `n_proc` `4`,
 `extra_params` `{}`, `save_zcoeffs` `false`. Under `engine: quick`, a
 `prior`, a non-`nnls` `fitter` and any `extra_params` are errors that
@@ -200,7 +200,7 @@ a path to your own directory of two-column spectra.
 `fit_prospector.json` is the equivalent for the Prospector backend, which
 needs the `prospector` extra and an FSPS checkout at `$SPS_HOME`.
 
-The `prospector` block has 31 keys and only one required
+The `prospector` block has 33 keys and only one required
 (`stellar_library`), but its shape is conditional, so the minimal config
 that implies does **not** load. `fit_redshift` defaults `true`, and
 `true` requires a `zred` block — start from `fit_prospector.json` rather
